@@ -20,9 +20,17 @@ import androidx.media3.common.Player
 import androidx.media3.common.Timeline
 import androidx.media3.common.TrackSelectionParameters
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.database.StandaloneDatabaseProvider
+import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.ResolvingDataSource
+import androidx.media3.datasource.TransferListener
+import androidx.media3.datasource.cache.CacheDataSource
+import androidx.media3.datasource.cache.ContentMetadata
+import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
+import androidx.media3.datasource.cache.SimpleCache
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
@@ -223,6 +231,8 @@ class DualPlayerEngine @Inject constructor(
         // audible glitch right after the fade). This keeps offload enabled across crossfades.
         private const val POST_TRANSITION_OFFLOAD_GUARD_MS = 2_000L
         private const val MAX_AUXILIARY_TIMELINE_ITEMS = 200
+        private const val VIBES_STREAM_CACHE_BYTES = 512L * 1024L * 1024L
+        private const val VIBES_CACHE_KEY_PREFIX = "vibes_track_"
         private val LOCAL_MEDIA_SCHEMES = setOf("content", "file", "android.resource")
         private val REMOTE_MEDIA_SCHEMES = setOf("http", "https", "vibes")
         // Subset of REMOTE_MEDIA_SCHEMES: schemes that resolve to remote HTTPS stream URLs.
@@ -738,6 +748,51 @@ class DualPlayerEngine @Inject constructor(
 
     private var isReleased = false
     private val resolvedUriCache = LruCache<String, Uri>(100)
+    private val cacheLock = Any()
+    @Volatile
+    private var streamCacheInstance: SimpleCache? = null
+
+    private fun getOrCreateStreamCache(): SimpleCache {
+        streamCacheInstance?.let { return it }
+        return synchronized(cacheLock) {
+            streamCacheInstance?.let { return it }
+            val cacheDir = File(context.cacheDir, "vibes_stream_cache")
+            val evictor = LeastRecentlyUsedCacheEvictor(VIBES_STREAM_CACHE_BYTES)
+            val dbProvider = StandaloneDatabaseProvider(context)
+            SimpleCache(cacheDir, evictor, dbProvider).also {
+                streamCacheInstance = it
+            }
+        }
+    }
+
+    fun vibesCacheKey(spotifyId: String): String =
+        "$VIBES_CACHE_KEY_PREFIX${spotifyId.trim()}"
+
+    fun extractVibesSpotifyId(uriString: String): String? {
+        if (uriString.startsWith("vibes://track/")) {
+            return uriString.removePrefix("vibes://track/").substringBefore('?').trim().takeIf { it.isNotEmpty() }
+        }
+        val marker = "/api/tracks/stream/"
+        val idx = uriString.indexOf(marker)
+        if (idx >= 0) {
+            return uriString.substring(idx + marker.length).substringBefore('?').substringBefore('/').trim()
+                .takeIf { it.isNotEmpty() }
+        }
+        return null
+    }
+
+    fun isVibesUriCached(uriString: String): Boolean {
+        val spotifyId = extractVibesSpotifyId(uriString) ?: return false
+        return isSpotifyIdCached(spotifyId)
+    }
+
+    fun isSpotifyIdCached(spotifyId: String): Boolean {
+        val key = vibesCacheKey(spotifyId)
+        val cache = runCatching { getOrCreateStreamCache() }.getOrNull() ?: return false
+        val contentLength = ContentMetadata.getContentLength(cache.getContentMetadata(key))
+        if (contentLength <= 0L) return false
+        return cache.isCached(key, 0L, contentLength)
+    }
 
     // Whether the OS classifies this as a low-RAM device. Used to cap the player's max
     // prefetch depth so hi-res/lossless buffering (and the second player during a crossfade)
@@ -1077,21 +1132,51 @@ class DualPlayerEngine @Inject constructor(
         val resolver = object : ResolvingDataSource.Resolver {
             override fun resolveDataSpec(dataSpec: DataSpec): DataSpec {
                 val uri = dataSpec.uri
-                val scheme = uri.scheme
-                if (scheme in CLOUD_PROXY_SCHEMES) {
-                    val originalUri = uri.toString()
-                    val resolved = resolvedUriCache.get(originalUri)
+                val originalUri = uri.toString()
+                val spotifyId = extractVibesSpotifyId(originalUri)
+                val cacheKey = dataSpec.key ?: spotifyId?.let(::vibesCacheKey)
+
+                if (uri.scheme in CLOUD_PROXY_SCHEMES) {
+                    val cachedResolved = resolvedUriCache.get(originalUri)
+                    val resolved = cachedResolved ?: if (spotifyId != null) {
+                        runCatching {
+                            kotlinx.coroutines.runBlocking {
+                                vibesRepository.getStreamUrl(spotifyId).toUri()
+                            }
+                        }.getOrNull()?.also { resolvedUriCache.put(originalUri, it) }
+                    } else null
+
                     if (resolved != null) {
-                        return dataSpec.buildUpon().setUri(resolved).build()
+                        val builder = dataSpec.buildUpon().setUri(resolved)
+                        if (cacheKey != null) builder.setKey(cacheKey)
+                        return builder.build()
                     }
-                    Timber.tag("DualPlayerEngine").d("resolveDataSpec: Cache MISS for %s — using original URI", scheme)
+                    Timber.tag("DualPlayerEngine").d("resolveDataSpec: Cache MISS for %s — using original URI", uri.scheme)
+                }
+
+                if (cacheKey != null && dataSpec.key == null) {
+                    return dataSpec.buildUpon().setKey(cacheKey).build()
                 }
                 return dataSpec
             }
         }
-        
-        val dataSourceFactory = DefaultDataSource.Factory(context)
-        val resolvingFactory = ResolvingDataSource.Factory(dataSourceFactory, resolver)
+
+        val localDataSourceFactory = DefaultDataSource.Factory(context)
+        val httpDataSourceFactory = DefaultHttpDataSource.Factory()
+            .setConnectTimeoutMs(15_000)
+            .setReadTimeoutMs(30_000)
+            .setAllowCrossProtocolRedirects(true)
+        val cacheDataSourceFactory = CacheDataSource.Factory()
+            .setCache(getOrCreateStreamCache())
+            .setUpstreamDataSourceFactory(httpDataSourceFactory)
+            .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+        val routingFactory = DataSource.Factory {
+            StreamCacheRoutingDataSource(
+                httpCacheDataSource = cacheDataSourceFactory.createDataSource(),
+                localDataSource = localDataSourceFactory.createDataSource()
+            )
+        }
+        val resolvingFactory = ResolvingDataSource.Factory(routingFactory, resolver)
         val extractorsFactory = DefaultExtractorsFactory()
             // FLAG_WORKAROUND_IGNORE_EDIT_LISTS intentionally removed: it breaks Opus files
             // by discarding the edit list that encodes the pre-skip (encoder delay), causing
@@ -1188,10 +1273,9 @@ class DualPlayerEngine @Inject constructor(
     }
 
     private suspend fun resolveVibesUriAsync(uriString: String): Uri? = withContext(Dispatchers.IO) {
-        val spotifyId = uriString.removePrefix("vibes://track/").trim()
-        if (spotifyId.isBlank() || spotifyId == uriString) return@withContext null
+        val spotifyId = extractVibesSpotifyId(uriString) ?: return@withContext null
 
-        if (!connectivityStateHolder.isOnline.value) {
+        if (!connectivityStateHolder.isOnline.value && !isSpotifyIdCached(spotifyId)) {
             connectivityStateHolder.triggerOfflineBlockedEvent()
             return@withContext null
         }
@@ -1505,5 +1589,46 @@ class DualPlayerEngine @Inject constructor(
         playerB?.release()
         playerB = null
         isReleased = true
+    }
+
+    private class StreamCacheRoutingDataSource(
+        private val httpCacheDataSource: DataSource,
+        private val localDataSource: DataSource
+    ) : DataSource {
+        private var activeDataSource: DataSource? = null
+
+        override fun addTransferListener(transferListener: TransferListener) {
+            httpCacheDataSource.addTransferListener(transferListener)
+            localDataSource.addTransferListener(transferListener)
+        }
+
+        override fun open(dataSpec: DataSpec): Long {
+            val scheme = dataSpec.uri.scheme?.lowercase()
+            val selected = if (scheme == "http" || scheme == "https") {
+                httpCacheDataSource
+            } else {
+                localDataSource
+            }
+            activeDataSource = selected
+            return selected.open(dataSpec)
+        }
+
+        override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+            val current = activeDataSource ?: return C.RESULT_END_OF_INPUT
+            return current.read(buffer, offset, length)
+        }
+
+        override fun getUri(): Uri? = activeDataSource?.uri
+
+        override fun getResponseHeaders(): Map<String, List<String>> =
+            activeDataSource?.responseHeaders ?: emptyMap()
+
+        override fun close() {
+            try {
+                activeDataSource?.close()
+            } finally {
+                activeDataSource = null
+            }
+        }
     }
 }

@@ -684,7 +684,8 @@ class MediaControllerSyncStateHolder @Inject constructor(
 
                         // Offline check for Vibes cloud songs
                         if (song?.contentUriString?.startsWith("vibes:") == true &&
-                            !connectivityStateHolder.isOnline.value
+                            !connectivityStateHolder.isOnline.value &&
+                            !dualPlayerEngine.isVibesUriCached(song.contentUriString)
                         ) {
                             playerCtrl.pause()
                             cb.showNoInternetDialog()

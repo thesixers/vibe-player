@@ -515,8 +515,9 @@ class PlaybackDispatchStateHolder @Inject constructor(
             // Offline check for the starting song if it is a Vibes cloud song
             if (validStartSong.contentUriString.startsWith("vibes:")) {
                 val isOnline = connectivityStateHolder.isOnline.value
-                if (!isOnline) {
-                    Timber.w("Blocked playback: Offline Vibes stream.")
+                val isCached = dualPlayerEngine.isVibesUriCached(validStartSong.contentUriString)
+                if (!isOnline && !isCached) {
+                    Timber.w("Blocked playback: Offline Vibes stream not cached.")
                     cb.showNoInternetDialog()
                     return@launch
                 }
@@ -902,10 +903,17 @@ class PlaybackDispatchStateHolder @Inject constructor(
         }
 
         val resolvedUri = dualPlayerEngine.resolveCloudUri(originalUri)
-        return if (resolvedUri == originalUri) {
+        val cacheKey = dualPlayerEngine.extractVibesSpotifyId(originalUri.toString())
+            ?.let(dualPlayerEngine::vibesCacheKey)
+        return if (resolvedUri == originalUri && cacheKey == null) {
             mediaItem
         } else {
-            mediaItem.buildUpon().setUri(resolvedUri).build()
+            mediaItem.buildUpon()
+                .setUri(resolvedUri)
+                .apply {
+                    if (cacheKey != null) setCustomCacheKey(cacheKey)
+                }
+                .build()
         }
     }
 
