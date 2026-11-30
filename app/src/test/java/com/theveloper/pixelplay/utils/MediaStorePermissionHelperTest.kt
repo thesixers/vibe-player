@@ -36,10 +36,10 @@ class MediaStorePermissionHelperTest {
     @Test
     fun canUseSongIdForMediaStoreRequest_rejectsCloudProviderUris() {
         assertThat(
-            MediaStorePermissionHelper.canUseSongIdForMediaStoreRequest("netease://9317")
+            MediaStorePermissionHelper.canUseSongIdForMediaStoreRequest("vibes://track/abc123")
         ).isFalse()
         assertThat(
-            MediaStorePermissionHelper.canUseSongIdForMediaStoreRequest("telegram://123/456")
+            MediaStorePermissionHelper.canUseSongIdForMediaStoreRequest("https://vibesapi.hkai.site/api/tracks/stream/abc123")
         ).isFalse()
     }
 

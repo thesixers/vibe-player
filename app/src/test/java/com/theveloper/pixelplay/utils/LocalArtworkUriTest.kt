@@ -43,12 +43,12 @@ class LocalArtworkUriTest {
     @Test
     fun resolveSongArtworkUri_keepsCloudSourceArtworkUntouched() {
         val resolved = LocalArtworkUri.resolveSongArtworkUri(
-            storedUri = "telegram_art://123/456",
+            storedUri = "https://i.scdn.co/image/abc",
             songId = 42L,
-            contentUriString = "telegram://123/456"
+            contentUriString = "vibes://track/abc123"
         )
 
-        assertThat(resolved).isEqualTo("telegram_art://123/456")
+        assertThat(resolved).isEqualTo("https://i.scdn.co/image/abc")
     }
 
     @Test

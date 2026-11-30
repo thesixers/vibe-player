@@ -64,8 +64,6 @@ private const val SONG_DETAIL_PROJECTION = """
     songs.mime_type AS mime_type,
     songs.bitrate AS bitrate,
     songs.sample_rate AS sample_rate,
-    songs.telegram_chat_id AS telegram_chat_id,
-    songs.telegram_file_id AS telegram_file_id,
     songs.artists_json AS artists_json,
     songs.source_type AS source_type
 """
@@ -76,8 +74,7 @@ private const val SONG_LIST_PROJECTION = """
     id, title, artist_name, artist_id, album_artist, album_name, album_id,
     content_uri_string, album_art_uri_string, duration, genre, file_path,
     parent_directory_path, is_favorite, NULL AS lyrics, track_number, disc_number,
-    year, date_added, mime_type, bitrate, sample_rate, telegram_chat_id,
-    telegram_file_id, artists_json, source_type
+    year, date_added, mime_type, bitrate, sample_rate, artists_json, source_type
 """
 
 data class DeviceCapabilitySongRow(
@@ -239,39 +236,7 @@ interface MusicDao {
     suspend fun deleteLyricsBySongIds(songIds: List<Long>)
 
     @Query("SELECT id FROM songs WHERE source_type = 1")
-    suspend fun getAllTelegramSongIds(): List<Long>
-
-    @Query("""
-        SELECT id FROM songs
-        WHERE source_type = 1
-        AND (telegram_chat_id = :chatId
-             OR content_uri_string LIKE 'telegram://' || :chatId || '/%')
-    """)
-    suspend fun getTelegramSongIdsByChatId(chatId: Long): List<Long>
-
-    @Query("""
-        SELECT s.id FROM songs s
-        INNER JOIN telegram_songs ts
-            ON ts.chat_id = s.telegram_chat_id
-            AND ('telegram://' || ts.chat_id || '/' || ts.message_id) = s.content_uri_string
-        WHERE ts.chat_id = :chatId AND ts.thread_id = :threadId
-    """)
-    suspend fun getTelegramSongIdsByTopicId(chatId: Long, threadId: Long): List<Long>
-
-    @Query("SELECT id FROM songs WHERE source_type = 2")
-    suspend fun getAllNeteaseSongIds(): List<Long>
-
-    @Query("SELECT id FROM songs WHERE source_type = 3")
-    suspend fun getAllGDriveSongIds(): List<Long>
-
-    @Query("SELECT id FROM songs WHERE source_type = 4")
-    suspend fun getAllQqMusicSongIds(): List<Long>
-
-    @Query("SELECT id FROM songs WHERE source_type = 5")
-    suspend fun getAllNavidromeSongIds(): List<Long>
-
-    @Query("SELECT id FROM songs WHERE source_type = 6")
-    suspend fun getAllJellyfinSongIds(): List<Long>
+    suspend fun getAllVibesSongIds(): List<Long>
 
     @Transaction
     suspend fun deleteSongsAndRelatedData(songIds: List<Long>) {
@@ -287,59 +252,10 @@ interface MusicDao {
     }
 
     @Transaction
-    suspend fun clearAllNeteaseSongs() {
-        val neteaseSongIds = getAllNeteaseSongIds()
-        if (neteaseSongIds.isEmpty()) return
-        deleteSongsAndRelatedData(neteaseSongIds)
-    }
-
-    @Transaction
-    suspend fun clearAllGDriveSongs() {
-        val gdriveSongIds = getAllGDriveSongIds()
-        if (gdriveSongIds.isEmpty()) return
-        deleteSongsAndRelatedData(gdriveSongIds)
-    }
-
-    @Transaction
-    suspend fun clearAllQqMusicSongs() {
-        val qqMusicSongIds = getAllQqMusicSongIds()
-        if (qqMusicSongIds.isEmpty()) return
-        deleteSongsAndRelatedData(qqMusicSongIds)
-    }
-
-    @Transaction
-    suspend fun clearAllNavidromeSongs() {
-        val navidromeSongIds = getAllNavidromeSongIds()
-        if (navidromeSongIds.isEmpty()) return
-        deleteSongsAndRelatedData(navidromeSongIds)
-    }
-
-    @Transaction
-    suspend fun clearAllJellyfinSongs() {
-        val jellyfinSongIds = getAllJellyfinSongIds()
-        if (jellyfinSongIds.isEmpty()) return
-        deleteSongsAndRelatedData(jellyfinSongIds)
-    }
-
-    @Transaction
-    suspend fun clearAllTelegramSongs() {
-        val telegramSongIds = getAllTelegramSongIds()
-        if (telegramSongIds.isEmpty()) return
-        deleteSongsAndRelatedData(telegramSongIds)
-    }
-
-    @Transaction
-    suspend fun clearTelegramSongsForChat(chatId: Long) {
-        val telegramSongIds = getTelegramSongIdsByChatId(chatId)
-        if (telegramSongIds.isEmpty()) return
-        deleteSongsAndRelatedData(telegramSongIds)
-    }
-
-    @Transaction
-    suspend fun clearTelegramSongsForTopic(chatId: Long, threadId: Long) {
-        val songIds = getTelegramSongIdsByTopicId(chatId, threadId)
-        if (songIds.isEmpty()) return
-        deleteSongsAndRelatedData(songIds)
+    suspend fun clearAllVibesSongs() {
+        val vibesSongIds = getAllVibesSongIds()
+        if (vibesSongIds.isEmpty()) return
+        deleteSongsAndRelatedData(vibesSongIds)
     }
 
     /**

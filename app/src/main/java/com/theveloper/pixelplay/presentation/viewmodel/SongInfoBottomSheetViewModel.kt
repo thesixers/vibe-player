@@ -17,6 +17,8 @@ import com.theveloper.pixelplay.data.database.MusicDao
 import com.theveloper.pixelplay.data.database.toArtist
 import com.theveloper.pixelplay.data.model.Artist
 import com.theveloper.pixelplay.data.model.Song
+import com.theveloper.pixelplay.data.vibes.VibesBackupOutcome
+import com.theveloper.pixelplay.data.vibes.VibesRepository
 import com.theveloper.pixelplay.data.service.wear.PhoneWatchTransferState
 import com.theveloper.pixelplay.data.service.wear.PhoneWatchTransferStateStore
 import com.theveloper.pixelplay.data.service.wear.WearPhoneTransferSender
@@ -47,6 +49,7 @@ class SongInfoBottomSheetViewModel @Inject constructor(
     private val wearPhoneTransferSender: WearPhoneTransferSender,
     private val transferStateStore: PhoneWatchTransferStateStore,
     private val musicDao: MusicDao,
+    private val vibesRepository: VibesRepository,
     @ApplicationContext private val appContext: Context,
 ) : ViewModel() {
 
@@ -107,6 +110,50 @@ class SongInfoBottomSheetViewModel @Inject constructor(
     )
 
     val audioMeta: StateFlow<AudioMeta?> = _audioMeta.asStateFlow()
+
+    val downloadingVibesIds: StateFlow<Set<String>> = vibesRepository.downloadingSpotifyIds
+    val backingUpLocalSongIds: StateFlow<Set<Long>> = vibesRepository.backingUpLocalSongIds
+    val backedUpLocalSongIds: StateFlow<Set<Long>> = vibesRepository.backedUpLocalSongIds
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5_000L),
+            initialValue = emptySet(),
+        )
+
+    fun isVibesCloudSong(song: Song): Boolean {
+        return song.contentUriString.startsWith("vibes://", ignoreCase = true) ||
+            song.contentUriString.startsWith("vibes:", ignoreCase = true)
+    }
+
+    fun downloadVibesSong(song: Song, onComplete: (String) -> Unit) {
+        viewModelScope.launch {
+            vibesRepository.downloadTrack(song).fold(
+                onSuccess = {
+                    onComplete("Saved \"${song.title}\" to Music/Vibes")
+                },
+                onFailure = { error ->
+                    onComplete(error.localizedMessage ?: "Failed to download track")
+                }
+            )
+        }
+    }
+
+    fun backupSongToVibes(song: Song, onComplete: (String) -> Unit) {
+        viewModelScope.launch {
+            vibesRepository.backupTrack(song).fold(
+                onSuccess = { outcome ->
+                    val message = when (outcome) {
+                        VibesBackupOutcome.Uploaded -> "Backed up \"${song.title}\" to Vibes"
+                        VibesBackupOutcome.AlreadyBackedUp -> "\"${song.title}\" is already backed up"
+                    }
+                    onComplete(message)
+                },
+                onFailure = { error ->
+                    onComplete(error.localizedMessage ?: "Failed to back up track")
+                }
+            )
+        }
+    }
 
     fun loadArtistsForSong(song: Song) {
         val refs = song.artists
@@ -269,12 +316,7 @@ class SongInfoBottomSheetViewModel @Inject constructor(
     private fun getCloudProviderLabel(contentUriString: String): String? {
         val normalized = contentUriString.lowercase().trim()
         return when {
-            normalized.startsWith("telegram://") || normalized.startsWith("telegram:") -> "Telegram"
-            normalized.startsWith("netease://") || normalized.startsWith("netease:") -> "Netease Music"
-            normalized.startsWith("qqmusic://") || normalized.startsWith("qqmusic:") -> "QQ Music"
-            normalized.startsWith("navidrome://") || normalized.startsWith("navidrome:") -> "Navidrome"
-            normalized.startsWith("gdrive://") || normalized.startsWith("gdrive:") -> "Google Drive"
-            normalized.startsWith("jellyfin://") || normalized.startsWith("jellyfin:") -> "Jellyfin"
+            normalized.startsWith("vibes://") || normalized.startsWith("vibes:") -> "Vibes"
             else -> null
         }
     }

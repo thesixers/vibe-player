@@ -16,8 +16,6 @@ import com.kyant.taglib.TagLib
 import com.theveloper.pixelplay.data.database.ArtistEntity
 import com.theveloper.pixelplay.data.database.MusicDao
 import com.theveloper.pixelplay.data.database.SongArtistCrossRef
-import com.theveloper.pixelplay.data.database.TelegramDao // Added
-import com.theveloper.pixelplay.data.database.TelegramSongEntity // Added
 import com.theveloper.pixelplay.data.database.serializeArtistRefs
 import com.theveloper.pixelplay.data.model.ArtistRef
 import com.theveloper.pixelplay.data.preferences.UserPreferencesRepository
@@ -86,7 +84,6 @@ private sealed interface ReplayGainUpdate {
 class SongMetadataEditor(
     private val context: Context,
     private val musicDao: MusicDao,
-    private val telegramDao: TelegramDao, // Added
     private val userPreferencesRepository: UserPreferencesRepository
 ) {
 
@@ -286,14 +283,14 @@ class SongMetadataEditor(
                 )
             }
 
-            val isTelegramSong = songId < 0
-            val filePath = if (isTelegramSong) {
+            val isCloudSong = songId < 0
+            val filePath = if (isCloudSong) {
                 musicDao.getSongById(songId).first()?.filePath
             } else {
                 getFilePathFromMediaStore(songId)
             }
 
-            if (filePath.isNullOrBlank() && !isTelegramSong) {
+            if (filePath.isNullOrBlank() && !isCloudSong) {
                 Timber.tag(TAG).e("Could not get file path for songId: $songId")
                 return@withContext SongMetadataEditResult(
                     success = false,
@@ -417,9 +414,9 @@ class SongMetadataEditor(
             }
 
             val fileUpdateSuccess = if (!fileExists) {
-                if (isTelegramSong) {
+                if (isCloudSong) {
                     Timber.tag(TAG)
-                        .w("METADATA_EDIT: Telegram file not found (streaming?). Skipping file tags, updating DB only.")
+                        .w("METADATA_EDIT: Cloud file not local (streaming). Skipping file tags, updating DB only.")
                     true
                 } else {
                     Timber.tag(TAG).e("METADATA_EDIT: File does not exist: $finalFilePath")
@@ -449,7 +446,7 @@ class SongMetadataEditor(
                                 writeBackSuccess = true
                                 Timber.tag(TAG).d("Successfully wrote metadata directly to raw file path")
                             } else {
-                                val uri = if (!isTelegramSong) MediaStorePermissionHelper.getMediaStoreUri(context, songId) else null
+                                val uri = if (!isCloudSong) MediaStorePermissionHelper.getMediaStoreUri(context, songId) else null
                                 if (uri != null) {
                                     context.contentResolver.openFileDescriptor(uri, "rwt")?.use { pfd ->
                                         FileOutputStream(pfd.fileDescriptor).use { output ->
@@ -491,21 +488,7 @@ class SongMetadataEditor(
                 )
             }
 
-            if (isTelegramSong) {
-                val songEntity = musicDao.getSongById(songId).first()
-                if (songEntity?.telegramChatId != null && songEntity.telegramFileId != null) {
-                    val telegramId = "${songEntity.telegramChatId}_${songEntity.telegramFileId}"
-                    val telegramSong = telegramDao.getSongsByIds(listOf(telegramId)).first().firstOrNull()
-                    if (telegramSong != null) {
-                        val updatedTelegramSong = telegramSong.copy(
-                            title = newTitle,
-                            artist = newArtist,
-                        )
-                        telegramDao.insertSongs(listOf(updatedTelegramSong))
-                        Timber.d("Updated TelegramDao for song: $telegramId")
-                    }
-                }
-            } else {
+            if (!isCloudSong) {
                 val mediaStoreSuccess = updateMediaStoreMetadata(
                     songId = songId,
                     title = newTitle,

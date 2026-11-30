@@ -710,7 +710,7 @@ fun FullPlayerContent(
                                         fontWeight = FontWeight.SemiBold
                                     )
 
-                                    if (currentSong != null && (currentSong.telegramChatId != null || currentSong.contentUriString.startsWith("telegram:"))) {
+                                    if (currentSong != null && (currentSong.vibesSpotifyId != null || currentSong.contentUriString.startsWith("vibes:"))) {
                                         Icon(
                                             imageVector = androidx.compose.material.icons.Icons.Rounded.Cloud,
                                             contentDescription = stringResource(R.string.player_cd_cloud_stream),

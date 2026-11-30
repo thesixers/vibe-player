@@ -16,21 +16,11 @@ import org.json.JSONObject
 /** Integer constants for the `source_type` column — faster than LIKE checks on URI scheme. */
 object SourceType {
     const val LOCAL = 0
-    const val TELEGRAM = 1
-    const val NETEASE = 2
-    const val GDRIVE = 3
-    const val QQMUSIC = 4
-    const val NAVIDROME = 5
-    const val JELLYFIN = 6
+    const val VIBES = 1
 
     /** Derive source type from a content URI string (fallback for migration / conversion). */
     fun fromContentUri(uri: String): Int = when {
-        uri.startsWith("telegram://") -> TELEGRAM
-        uri.startsWith("netease://") -> NETEASE
-        uri.startsWith("gdrive://") -> GDRIVE
-        uri.startsWith("qqmusic://") -> QQMUSIC
-        uri.startsWith("navidrome://") -> NAVIDROME
-        uri.startsWith("jellyfin://") -> JELLYFIN
+        uri.startsWith("vibes://") -> VIBES
         else -> LOCAL
     }
 }
@@ -92,8 +82,6 @@ data class SongEntity(
     @ColumnInfo(name = "mime_type") val mimeType: String? = null,
     @ColumnInfo(name = "bitrate") val bitrate: Int? = null, // bits per second
     @ColumnInfo(name = "sample_rate") val sampleRate: Int? = null, // Hz
-    @ColumnInfo(name = "telegram_chat_id") val telegramChatId: Long? = null,
-    @ColumnInfo(name = "telegram_file_id") val telegramFileId: Int? = null,
     @ColumnInfo(name = "artists_json") val artistsJson: String? = null,
     @ColumnInfo(name = "source_type", defaultValue = "0") val sourceType: Int = SourceType.LOCAL
 )
@@ -123,27 +111,8 @@ private fun SongEntity.toSongInternal(artists: List<ArtistRef>): Song {
         discNumber = this.discNumber,
         dateAdded = this.dateAdded,
         year = this.year,
-        // Parse Telegram metadata from contentUriString
-        telegramChatId = if (this.contentUriString.startsWith("telegram://")) {
-            this.contentUriString.removePrefix("telegram://").split("/").getOrNull(0)?.toLongOrNull()
-        } else null,
-        telegramFileId = if (this.contentUriString.startsWith("telegram://")) {
-            this.contentUriString.removePrefix("telegram://").split("/").getOrNull(1)?.toIntOrNull()
-        } else null,
-        neteaseId = if (this.contentUriString.startsWith("netease://")) {
-            this.contentUriString.removePrefix("netease://").toLongOrNull()
-        } else null,
-        gdriveFileId = if (this.contentUriString.startsWith("gdrive://")) {
-            this.contentUriString.removePrefix("gdrive://")
-        } else null,
-        qqMusicMid = if (this.contentUriString.startsWith("qqmusic://")) {
-            this.contentUriString.removePrefix("qqmusic://")
-        } else null,
-        navidromeId = if (this.contentUriString.startsWith("navidrome://")) {
-            this.contentUriString.removePrefix("navidrome://")
-        } else null,
-        jellyfinId = if (this.contentUriString.startsWith("jellyfin://")) {
-            this.contentUriString.removePrefix("jellyfin://")
+        vibesSpotifyId = if (this.contentUriString.startsWith("vibes://track/")) {
+            this.contentUriString.removePrefix("vibes://track/")
         } else null,
         mimeType = this.mimeType,
         bitrate = this.bitrate,

@@ -15,28 +15,16 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         ArtistEntity::class,
         TransitionRuleEntity::class,
         SongArtistCrossRef::class,
-        TelegramSongEntity::class,
-        TelegramChannelEntity::class,
         SongEngagementEntity::class,
         FavoritesEntity::class,
         LyricsEntity::class,
-        NeteaseSongEntity::class,
-        NeteasePlaylistEntity::class,
-        GDriveSongEntity::class,
-        GDriveFolderEntity::class,
         PlaylistEntity::class,
         PlaylistSongEntity::class,
-        QqMusicSongEntity::class,
-        QqMusicPlaylistEntity::class,
-        NavidromeSongEntity::class,
-        NavidromePlaylistEntity::class,
-        TelegramTopicEntity::class,
-        JellyfinSongEntity::class,
-        JellyfinPlaylistEntity::class,
+        VibesSongEntity::class,
         AiCacheEntity::class,
         AiUsageEntity::class
     ],
-    version = 42,
+    version = 43,
     exportSchema = true
 )
 abstract class PixelPlayDatabase : RoomDatabase() {
@@ -44,16 +32,11 @@ abstract class PixelPlayDatabase : RoomDatabase() {
     abstract fun searchHistoryDao(): SearchHistoryDao
     abstract fun musicDao(): MusicDao
     abstract fun transitionDao(): TransitionDao
-    abstract fun telegramDao(): TelegramDao
     abstract fun engagementDao(): EngagementDao
     abstract fun favoritesDao(): FavoritesDao
     abstract fun lyricsDao(): LyricsDao
-    abstract fun neteaseDao(): NeteaseDao
-    abstract fun gdriveDao(): GDriveDao
     abstract fun localPlaylistDao(): LocalPlaylistDao
-    abstract fun qqmusicDao(): QqMusicDao
-    abstract fun navidromeDao(): NavidromeDao
-    abstract fun jellyfinDao(): JellyfinDao
+    abstract fun vibesDao(): VibesDao
     abstract fun aiCacheDao(): AiCacheDao
     abstract fun aiUsageDao(): AiUsageDao
 
@@ -1527,6 +1510,165 @@ abstract class PixelPlayDatabase : RoomDatabase() {
                 installSongsSearchSyncTriggers(db)
                 rebuildSongsSearchIndex(db)
             }
+        }
+
+        val MIGRATION_42_43 = object : Migration(42, 43) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                listOf(
+                    "telegram_songs",
+                    "telegram_channels",
+                    "telegram_topics",
+                    "netease_songs",
+                    "netease_playlists",
+                    "gdrive_songs",
+                    "gdrive_folders",
+                    "qqmusic_songs",
+                    "qqmusic_playlists",
+                    "navidrome_songs",
+                    "navidrome_playlists",
+                    "jellyfin_songs",
+                    "jellyfin_playlists"
+                ).forEach { legacyTable ->
+                    db.execSQL("DROP TABLE IF EXISTS `$legacyTable`")
+                }
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `vibes_songs` (
+                        `spotify_id` TEXT NOT NULL,
+                        `title` TEXT NOT NULL,
+                        `artist` TEXT NOT NULL,
+                        `album` TEXT NOT NULL,
+                        `duration_ms` INTEGER NOT NULL,
+                        `track_number` INTEGER NOT NULL,
+                        `disc_number` INTEGER,
+                        `year` INTEGER NOT NULL,
+                        `genre` TEXT,
+                        `artwork_url` TEXT,
+                        `local_song_id` INTEGER,
+                        `date_added` INTEGER NOT NULL,
+                        PRIMARY KEY(`spotify_id`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_vibes_songs_local_song_id` ON `vibes_songs` (`local_song_id`)")
+
+                // Remove legacy cloud songs (telegram/netease/gdrive/qqmusic/navidrome/jellyfin)
+                if (tableExists(db, "songs")) {
+                    db.execSQL("DELETE FROM songs WHERE source_type != 0")
+                }
+
+                recreateSongsTableV43(db)
+                installFavoriteSyncTriggers(db)
+                installSongsSearchSyncTriggers(db)
+                rebuildSongsSearchIndex(db)
+            }
+        }
+
+        private fun recreateSongsTableV43(db: SupportSQLiteDatabase) {
+            val songsTableExists = tableExists(db, "songs")
+            val columns = if (songsTableExists) getTableColumns(db, "songs") else emptySet()
+
+            db.execSQL("DROP TABLE IF EXISTS songs_new")
+            db.execSQL(
+                """
+                    CREATE TABLE songs_new (
+                        id INTEGER NOT NULL,
+                        title TEXT NOT NULL,
+                        artist_name TEXT NOT NULL,
+                        artist_id INTEGER NOT NULL,
+                        album_artist TEXT,
+                        album_name TEXT NOT NULL,
+                        album_id INTEGER NOT NULL,
+                        content_uri_string TEXT NOT NULL,
+                        album_art_uri_string TEXT,
+                        duration INTEGER NOT NULL,
+                        genre TEXT,
+                        file_path TEXT NOT NULL,
+                        parent_directory_path TEXT NOT NULL,
+                        is_favorite INTEGER NOT NULL DEFAULT 0,
+                        lyrics TEXT DEFAULT null,
+                        track_number INTEGER NOT NULL DEFAULT 0,
+                        disc_number INTEGER DEFAULT null,
+                        year INTEGER NOT NULL DEFAULT 0,
+                        date_added INTEGER NOT NULL DEFAULT 0,
+                        mime_type TEXT,
+                        bitrate INTEGER,
+                        sample_rate INTEGER,
+                        artists_json TEXT,
+                        source_type INTEGER NOT NULL DEFAULT 0,
+                        PRIMARY KEY(id),
+                        FOREIGN KEY(album_id) REFERENCES albums(id) ON UPDATE NO ACTION ON DELETE CASCADE,
+                        FOREIGN KEY(artist_id) REFERENCES artists(id) ON UPDATE NO ACTION ON DELETE SET NULL
+                    )
+                """.trimIndent()
+            )
+
+            val requiredColumns = setOf(
+                "id",
+                "title",
+                "artist_name",
+                "artist_id",
+                "album_name",
+                "album_id",
+                "content_uri_string",
+                "duration",
+                "file_path"
+            )
+
+            if (songsTableExists && requiredColumns.all(columns::contains)) {
+                val albumArtistExpr = columnExpr(columns, "album_artist", "NULL")
+                val albumArtUriExpr = columnExpr(columns, "album_art_uri_string", "NULL")
+                val genreExpr = columnExpr(columns, "genre", "NULL")
+                val parentDirectoryPathExpr = columnExpr(columns, "parent_directory_path", "''")
+                val isFavoriteExpr = columnExpr(columns, "is_favorite", "0")
+                val lyricsExpr = columnExpr(columns, "lyrics", "NULL")
+                val trackNumberExpr = columnExpr(columns, "track_number", "0")
+                val discNumberExpr = columnExpr(columns, "disc_number", "NULL")
+                val yearExpr = columnExpr(columns, "year", "0")
+                val dateAddedExpr = columnExpr(columns, "date_added", "0")
+                val mimeTypeExpr = columnExpr(columns, "mime_type", "NULL")
+                val bitrateExpr = columnExpr(columns, "bitrate", "NULL")
+                val sampleRateExpr = columnExpr(columns, "sample_rate", "NULL")
+                val artistsJsonExpr = columnExpr(columns, "artists_json", "NULL")
+                val sourceTypeExpr = columnExpr(columns, "source_type", "0")
+
+                db.execSQL(
+                    """
+                        INSERT OR REPLACE INTO songs_new (
+                            id, title, artist_name, artist_id, album_artist,
+                            album_name, album_id, content_uri_string, album_art_uri_string,
+                            duration, genre, file_path, parent_directory_path,
+                            is_favorite, lyrics, track_number, disc_number,
+                            year, date_added, mime_type, bitrate, sample_rate,
+                            artists_json, source_type
+                        )
+                        SELECT
+                            id, title, artist_name, artist_id, $albumArtistExpr,
+                            album_name, album_id, content_uri_string, $albumArtUriExpr,
+                            duration, $genreExpr, file_path, $parentDirectoryPathExpr,
+                            $isFavoriteExpr, $lyricsExpr, $trackNumberExpr, $discNumberExpr,
+                            $yearExpr, $dateAddedExpr, $mimeTypeExpr, $bitrateExpr, $sampleRateExpr,
+                            $artistsJsonExpr, $sourceTypeExpr
+                        FROM songs
+                        WHERE id IS NOT NULL
+                          AND title IS NOT NULL
+                          AND artist_name IS NOT NULL
+                          AND artist_id IS NOT NULL
+                          AND album_name IS NOT NULL
+                          AND album_id IS NOT NULL
+                          AND content_uri_string IS NOT NULL
+                          AND duration IS NOT NULL
+                          AND file_path IS NOT NULL
+                    """.trimIndent()
+                )
+            }
+
+            if (songsTableExists) {
+                db.execSQL("DROP TABLE songs")
+            }
+            db.execSQL("ALTER TABLE songs_new RENAME TO songs")
+            createSongsEntityIndexes(db)
         }
 
     }

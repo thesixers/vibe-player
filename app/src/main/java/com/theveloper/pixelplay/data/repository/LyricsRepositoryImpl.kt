@@ -363,19 +363,16 @@ class LyricsRepositoryImpl @Inject constructor(
         forceRefresh: Boolean
     ): Lyrics? = withContext(Dispatchers.IO) {
         val cacheKey = generateCacheKey(song.id)
-        val isNeteaseTrack = isNeteaseSong(song)
-        
+
         Log.d(TAG, "===== FETCH LYRICS START: ${song.displayArtist} - ${song.title} (forceRefresh=$forceRefresh, source=$sourcePreference) =====")
 
         // Check in-memory cache unless force refresh (early return - matching Rhythm)
-        if (!forceRefresh && !isNeteaseTrack) {
+        if (!forceRefresh) {
             lyricsCache.get(cacheKey)?.let { cached ->
                 Log.d(TAG, "===== RETURNING IN-MEMORY CACHED LYRICS =====")
                 return@withContext cached
             }
             Log.d(TAG, "===== NO IN-MEMORY CACHE HIT, proceeding to fetch =====")
-        } else if (!forceRefresh && isNeteaseTrack) {
-            Log.d(TAG, "===== BYPASSING IN-MEMORY CACHE FOR NETEASE TRACK =====")
         } else {
             Log.d(TAG, "===== FORCE REFRESH - BYPASSING IN-MEMORY CACHE =====")
         }
@@ -464,17 +461,6 @@ class LyricsRepositoryImpl @Inject constructor(
      * Fetches lyrics from LRCLIB API with rate limiting (matching Rhythm)
      */
     private suspend fun fetchLyricsFromAPI(song: Song): Lyrics? = withContext(Dispatchers.IO) {
-        val isNetease = isNeteaseSong(song)
-
-        if (isNetease) {
-            val amlLyrics = fetchFromAmlldb(song)
-            if (amlLyrics != null) {
-                Log.d(TAG, "===== LOADED WORD-BY-WORD LYRICS FROM AMLLDB =====")
-                return@withContext amlLyrics
-            }
-            Log.d(TAG, "AMLLDB unavailable for Netease song, falling back to cache/LRCLIB")
-        }
-
         // Check JSON disk cache first (matching Rhythm)
         val cachedJson = loadLocalLyricsJson(song)
         if (cachedJson != null) {
@@ -867,48 +853,6 @@ class LyricsRepositoryImpl @Inject constructor(
     private fun isUnknownArtist(value: String): Boolean =
         normalizeForMatch(value) in UNKNOWN_ARTISTS
 
-    private fun isNeteaseSong(song: Song): Boolean =
-        song.neteaseId != null || song.contentUriString.startsWith("netease://")
-
-    private fun resolveNeteaseSongId(song: Song): Long? {
-        song.neteaseId?.let { return it }
-        if (!song.contentUriString.startsWith("netease://")) return null
-        return Uri.parse(song.contentUriString).host?.toLongOrNull()
-    }
-
-    private suspend fun fetchFromAmlldb(song: Song): Lyrics? = withContext(Dispatchers.IO) {
-        val neteaseSongId = resolveNeteaseSongId(song) ?: return@withContext null
-        val request = Request.Builder()
-            .url("$AMLLDB_NCM_LYRICS_BASE_URL$neteaseSongId")
-            .get()
-            .build()
-
-        try {
-            val ttml = withNetworkRetry(
-                operationName = "amlldb_fetch:$neteaseSongId",
-                shouldRetry = { throwable -> throwable is IOException }
-            ) {
-                okHttpClient.newCall(request).execute().use { response ->
-                    when {
-                        response.isSuccessful -> response.body.string()
-                        response.code.isRetryableHttpStatusCode() ->
-                            throw IOException("AMLLDB HTTP ${response.code} for songId=$neteaseSongId")
-                        else -> ""
-                    }
-                }
-            }
-
-            if (ttml.isBlank() || ttml.contains("歌词不存在")) return@withContext null
-            val lrc = convertAmlTtmlToLrc(ttml) ?: return@withContext null
-            val parsed = LyricsUtils.parseLyrics(lrc)
-            if (!parsed.isValid()) return@withContext null
-            return@withContext parsed.copy(areFromRemote = true)
-        } catch (e: Exception) {
-            Log.w(TAG, "AMLLDB fetch failed for $neteaseSongId: ${e.message}")
-            return@withContext null
-        }
-    }
-
     private fun convertAmlTtmlToLrc(ttml: String): String? {
         val lineRegex = Regex(
             "<p\\b[^>]*\\bbegin=\"([^\"]+)\"[^>]*>(.*?)</p>",
@@ -1156,8 +1100,12 @@ class LyricsRepositoryImpl @Inject constructor(
      * Load embedded lyrics from audio file metadata
      */
     private suspend fun loadEmbeddedLyricsFromMetadata(song: Song): Lyrics? = withContext(Dispatchers.IO) {
-        // Skip embedded lyrics for Telegram songs (not supported yet/streamed)
-        if (song.contentUriString.startsWith("telegram://") || song.contentUriString.isEmpty()) {
+        // Skip embedded lyrics for streamed cloud songs
+        if (song.contentUriString.startsWith("vibes://") ||
+            song.contentUriString.startsWith("http://") ||
+            song.contentUriString.startsWith("https://") ||
+            song.contentUriString.isEmpty()
+        ) {
             return@withContext null
         }
 

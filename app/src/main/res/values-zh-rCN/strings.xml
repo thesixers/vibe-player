@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">PixelPlayer</string>
+    <string name="app_name">Vibes Player</string>
     <string name="app_tagline">音乐播放器</string>
     <string name="app_name_change_title">应用名称更改</string>
     <string name="app_name_change_message">由于商标相关问题，我们将应用名称从 PixelPlay 更改为 PixelPlayer。请继续享受音乐！</string>

@@ -59,7 +59,6 @@ class PlaybackDispatchCallbacks(
     val sendToast: (String) -> Unit,
     val emitToast: suspend (String) -> Unit,
     val showNoInternetDialog: () -> Unit,
-    val ensureTelegramObservers: () -> Unit,
     val cancelTransitionScheduler: () -> Unit,
     val incrementSongScore: (Song) -> Unit,
     val resetPredictiveBackState: () -> Unit,
@@ -513,25 +512,13 @@ class PlaybackDispatchStateHolder @Inject constructor(
             val validStartSong =
                 validSongs.firstOrNull { it.id == startSong.id } ?: validSongs.first()
 
-            // Offline check for the starting song if it is a Telegram song
-            if (validStartSong.contentUriString.startsWith("telegram:")) {
-                cb.ensureTelegramObservers()
+            // Offline check for the starting song if it is a Vibes cloud song
+            if (validStartSong.contentUriString.startsWith("vibes:")) {
                 val isOnline = connectivityStateHolder.isOnline.value
-                val fileId = validStartSong.telegramFileId
-
-                Timber.d("Offline Check: fileId=$fileId, contentUri=${validStartSong.contentUriString}, isOnline=$isOnline")
-
                 if (!isOnline) {
-                     if (fileId != null) {
-                         val isCached = musicRepository.telegramRepository.isFileCached(fileId)
-                         Timber.d("Offline Check: isCached=$isCached")
-                         throwIfDirectPlaybackRequestIsStale(requestToken)
-                         if (!isCached) {
-                             Timber.w("Blocked playback: Offline and not cached.")
-                             cb.showNoInternetDialog()
-                             return@launch
-                         }
-                     }
+                    Timber.w("Blocked playback: Offline Vibes stream.")
+                    cb.showNoInternetDialog()
+                    return@launch
                 }
             }
 
@@ -910,19 +897,8 @@ class PlaybackDispatchStateHolder @Inject constructor(
         val mediaItem = MediaItemBuilder.build(song)
         val originalUri = mediaItem.localConfiguration?.uri ?: return mediaItem
         val scheme = originalUri.scheme
-        if (
-            scheme != "telegram" &&
-            scheme != "netease" &&
-            scheme != "qqmusic" &&
-            scheme != "navidrome" &&
-            scheme != "jellyfin" &&
-            scheme != "gdrive"
-        ) {
+        if (scheme != "vibes") {
             return mediaItem
-        }
-
-        if (scheme == "telegram") {
-            cb.ensureTelegramObservers()
         }
 
         val resolvedUri = dualPlayerEngine.resolveCloudUri(originalUri)

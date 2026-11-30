@@ -30,7 +30,7 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "PixelPlay"
+rootProject.name = "VibesPlayer"
 include(":app")
 include(":shared")
 include(":wear")

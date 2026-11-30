@@ -47,6 +47,9 @@ import androidx.compose.material.icons.filled.QueueMusic
 import androidx.compose.material.icons.rounded.Album
 import androidx.compose.material.icons.rounded.AudioFile
 import androidx.compose.material.icons.rounded.Cloud
+import androidx.compose.material.icons.rounded.CloudDone
+import androidx.compose.material.icons.rounded.CloudDownload
+import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.MusicNote
@@ -183,6 +186,12 @@ fun SongInfoBottomSheet(
     }
     val canSendToWatch = remember(song.path, song.contentUriString) {
         songInfoViewModel.isLocalSongForWatchTransfer(song)
+    }
+    val downloadingVibesIds by songInfoViewModel.downloadingVibesIds.collectAsStateWithLifecycle()
+    val backingUpLocalSongIds by songInfoViewModel.backingUpLocalSongIds.collectAsStateWithLifecycle()
+    val backedUpLocalSongIds by songInfoViewModel.backedUpLocalSongIds.collectAsStateWithLifecycle()
+    val isVibesCloudSong = remember(song.contentUriString) {
+        songInfoViewModel.isVibesCloudSong(song)
     }
 
     LaunchedEffect(songInfoViewModel) {
@@ -574,6 +583,94 @@ fun SongInfoBottomSheet(
                                                 showText = true,
                                                 onClick = { showTonePickerDialog = true },
                                             )
+                                        }
+
+                                        if (isVibesCloudSong) {
+                                            val spotifyId = song.vibesSpotifyId
+                                                ?: song.contentUriString.substringAfterLast("/")
+                                            val isDownloadingVibes = spotifyId in downloadingVibesIds
+                                            FilledTonalButton(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .heightIn(min = 56.dp),
+                                                enabled = !isDownloadingVibes,
+                                                shape = CircleShape,
+                                                colors = ButtonDefaults.filledTonalButtonColors(
+                                                    containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                                                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                                                ),
+                                                onClick = {
+                                                    songInfoViewModel.downloadVibesSong(song) { message ->
+                                                        Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+                                                    }
+                                                }
+                                            ) {
+                                                if (isDownloadingVibes) {
+                                                    CircularProgressIndicator(
+                                                        modifier = Modifier.size(18.dp),
+                                                        strokeWidth = 2.dp
+                                                    )
+                                                } else {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.CloudDownload,
+                                                        contentDescription = null,
+                                                        modifier = Modifier.size(20.dp)
+                                                    )
+                                                }
+                                                Spacer(Modifier.width(8.dp))
+                                                Text(
+                                                    text = if (isDownloadingVibes) "Downloading from Vibes..." else "Download to device",
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                        } else if (canSendToWatch) {
+                                            val localSongId = song.id.toLongOrNull()
+                                            val isBackingUp = localSongId != null && localSongId in backingUpLocalSongIds
+                                            val isBackedUp = localSongId != null && localSongId in backedUpLocalSongIds
+                                            FilledTonalButton(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .heightIn(min = 56.dp),
+                                                enabled = !isBackingUp,
+                                                shape = CircleShape,
+                                                colors = ButtonDefaults.filledTonalButtonColors(
+                                                    containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                                                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                                                ),
+                                                onClick = {
+                                                    songInfoViewModel.backupSongToVibes(song) { message ->
+                                                        Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+                                                    }
+                                                }
+                                            ) {
+                                                when {
+                                                    isBackingUp -> CircularProgressIndicator(
+                                                        modifier = Modifier.size(18.dp),
+                                                        strokeWidth = 2.dp
+                                                    )
+                                                    isBackedUp -> Icon(
+                                                        imageVector = Icons.Rounded.CloudDone,
+                                                        contentDescription = null,
+                                                        modifier = Modifier.size(20.dp)
+                                                    )
+                                                    else -> Icon(
+                                                        imageVector = Icons.Rounded.CloudUpload,
+                                                        contentDescription = null,
+                                                        modifier = Modifier.size(20.dp)
+                                                    )
+                                                }
+                                                Spacer(Modifier.width(8.dp))
+                                                Text(
+                                                    text = when {
+                                                        isBackingUp -> "Backing up to Vibes..."
+                                                        isBackedUp -> "Backed up to Vibes"
+                                                        else -> "Back up to Vibes"
+                                                    },
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
                                         }
 
                                         Spacer(Modifier.height(80.dp))
