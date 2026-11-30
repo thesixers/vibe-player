@@ -467,7 +467,7 @@ class VibesRepository @Inject constructor(
                 metadata = metadataBody
             )
             if (!uploadResponse.isSuccessful) {
-                throw IOException("Upload failed with HTTP ${uploadResponse.code}")
+                throw IOException("Upload failed with HTTP ${uploadResponse.code()}")
             }
 
             vibesDao.upsertSong(trackMetadata.toVibesSongEntity(localSongId = localId))
