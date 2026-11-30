@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Vibes Player Integration
+- **Rebranded App Identity**: Updated `applicationId` to `com.vibes.player`, app display name to `Vibes Player`, Gradle project name to `VibesPlayer`, and replaced launcher icons with the Vibes Player logo while preserving upstream licenses and PixelPlayer attribution.
+- **Vibes Server Integration**: Added `VibesApiService`, `VibesRepository`, `VibesSongEntity`/`VibesDao` (Room v43), `VibesBackupWorker`, `VibesSettingsScreen`, and per-song **Download to device** (`Music/Vibes`) and **Back up to Vibes** actions inside `SongInfoBottomSheet`.
+- **Unified Library Cleanup**: Removed legacy cloud providers (`Telegram`, `Netease`, `QQ Music`, `Google Drive`, `Navidrome`, `Jellyfin`), top-bar provider selector, and `AccountsScreen`.
+
 ## [0.7.5-beta] - 2026-06-13
 
 ### Added
