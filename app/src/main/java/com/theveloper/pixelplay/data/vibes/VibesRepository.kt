@@ -345,10 +345,11 @@ class VibesRepository @Inject constructor(
             Result.success(unifiedSongs.size)
         } catch (e: Exception) {
             Timber.e(e, "Failed to sync Vibes library")
+            val reason = e.localizedMessage?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
             _syncState.update {
                 it.copy(
                     isSyncing = false,
-                    lastError = e.message ?: "Vibes sync failed"
+                    lastError = "Sync error ($reason)"
                 )
             }
             Result.failure(e)
@@ -561,10 +562,11 @@ class VibesRepository @Inject constructor(
             Result.success(VibesBackupSummary(uploaded, skipped, failed))
         } catch (e: Exception) {
             Timber.e(e, "Failed batch backup to Vibes")
+            val reason = e.localizedMessage?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
             _syncState.update {
                 it.copy(
                     isBackingUp = false,
-                    lastError = e.message ?: "Backup failed"
+                    lastError = "Backup error ($reason)"
                 )
             }
             Result.failure(e)

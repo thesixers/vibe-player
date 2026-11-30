@@ -60,6 +60,9 @@
 # Mantener clases de datos y sus miembros para evitar que R8 Full elimine campos
 -keepclassmembers class com.theveloper.pixelplay.data.model.** { *; }
 -keepclassmembers class com.theveloper.pixelplay.domain.model.** { *; }
+-keep class com.theveloper.pixelplay.data.network.vibes.** { *; }
+-keepclassmembers class com.theveloper.pixelplay.data.network.vibes.** { *; }
+-keep class com.theveloper.pixelplay.data.database.VibesSongEntity { *; }
 
 -keepattributes Signature, InnerClasses, EnclosingMethod, AnnotationDefault, *Annotation*
 
