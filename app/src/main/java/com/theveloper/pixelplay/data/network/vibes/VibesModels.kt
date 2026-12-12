@@ -46,7 +46,9 @@ data class VibesTrackDto(
     @SerializedName("images")
     val images: List<VibesImageDto>? = null,
     @SerializedName("artists")
-    val artists: List<VibesArtistDto>? = null
+    val artists: List<VibesArtistDto>? = null,
+    @SerializedName("album")
+    val album: VibesAlbumDto? = null
 )
 
 data class VibesPaginationDto(

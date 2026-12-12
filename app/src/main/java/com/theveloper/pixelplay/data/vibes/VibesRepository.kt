@@ -1,18 +1,29 @@
 package com.theveloper.pixelplay.data.vibes
 
+import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
+import android.graphics.BitmapFactory
+import android.media.MediaScannerConnection
 import android.net.Uri
+import android.os.Build
 import android.os.Environment
+import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
 import androidx.core.net.toUri
 import androidx.work.WorkManager
 import com.google.gson.Gson
+import com.kyant.taglib.Picture
+import com.kyant.taglib.TagLib
 import com.theveloper.pixelplay.data.database.AlbumEntity
 import com.theveloper.pixelplay.data.database.ArtistEntity
+import com.theveloper.pixelplay.data.database.FavoritesDao
+import com.theveloper.pixelplay.data.database.FavoritesEntity
+import com.theveloper.pixelplay.data.database.LocalPlaylistDao
 import com.theveloper.pixelplay.data.database.MusicDao
 import com.theveloper.pixelplay.data.database.SongArtistCrossRef
 import com.theveloper.pixelplay.data.database.SongEntity
+import com.theveloper.pixelplay.data.database.SongSummary
 import com.theveloper.pixelplay.data.database.SourceType
 import com.theveloper.pixelplay.data.database.VibesDao
 import com.theveloper.pixelplay.data.database.VibesSongEntity
@@ -25,9 +36,12 @@ import com.theveloper.pixelplay.data.network.vibes.VibesArtistDto
 import com.theveloper.pixelplay.data.network.vibes.VibesTrackDto
 import com.theveloper.pixelplay.data.preferences.UserPreferencesRepository
 import com.theveloper.pixelplay.data.worker.SyncWorker
+import com.theveloper.pixelplay.utils.LocalArtworkUri
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
+import java.io.RandomAccessFile
 import java.util.concurrent.TimeUnit
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -47,6 +61,9 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.asRequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
+import org.jaudiotagger.audio.AudioFileIO
+import org.jaudiotagger.tag.FieldKey
+import org.jaudiotagger.tag.images.AndroidArtwork
 import timber.log.Timber
 
 data class VibesSyncState(
@@ -75,6 +92,8 @@ class VibesRepository @Inject constructor(
     private val apiService: VibesApiService,
     private val vibesDao: VibesDao,
     private val musicDao: MusicDao,
+    private val favoritesDao: FavoritesDao,
+    private val localPlaylistDao: LocalPlaylistDao,
     private val userPreferencesRepository: UserPreferencesRepository,
     private val gson: Gson,
     okHttpClient: OkHttpClient
@@ -87,6 +106,7 @@ class VibesRepository @Inject constructor(
         private const val VIBES_ALBUM_ID_OFFSET = 100_000_000L
         private const val VIBES_ARTIST_ID_OFFSET = 200_000_000L
         private const val DOWNLOAD_SUBFOLDER = "Vibes"
+        private const val DURATION_MATCH_TOLERANCE_MS = 8_000L
     }
 
     private val transferClient: OkHttpClient = okHttpClient.newBuilder()
@@ -166,10 +186,46 @@ class VibesRepository @Inject constructor(
                 page++
             } while (page <= totalPages)
 
-            val albumInfoBySpotifyId = fetchAlbumLookup(baseUrl)
+            val tracksMissingAlbum = allTracks.filter { it.album == null || it.album.name.isBlank() }
+            val fallbackAlbums = if (tracksMissingAlbum.isNotEmpty()) {
+                fetchAlbumLookup(baseUrl, tracksMissingAlbum)
+            } else {
+                FallbackAlbumLookup(emptyMap(), emptyMap())
+            }
 
-            val existingLocalMatches = vibesDao.getAllSongsOnce()
-                .associateBy { it.spotifyId }
+            val existingLocalMatches = vibesDao.getAllSongsOnce().associateBy { it.spotifyId }
+            val allExistingSongs = musicDao.getAllSongsList()
+            val allExistingCrossRefs = musicDao.getAllSongArtistCrossRefsList()
+            val localSongs = allExistingSongs.filter { it.sourceType == SourceType.LOCAL }
+            val localSongIds = localSongs.mapTo(HashSet()) { it.id }
+            val localSummaries = localSongs.map {
+                SongSummary(
+                    id = it.id,
+                    title = it.title,
+                    artistName = it.artistName,
+                    albumName = it.albumName,
+                    duration = it.duration
+                )
+            }
+            val localById = localSummaries.associateBy { it.id }
+            val localAlbumSongCounts = localSongs.groupingBy { it.albumId }.eachCount()
+            val localArtistSongIdsByArtist = allExistingCrossRefs
+                .asSequence()
+                .filter { it.songId in localSongIds }
+                .groupBy(keySelector = { it.artistId }, valueTransform = { it.songId })
+
+            val existingArtistsRaw = musicDao.getAllArtistsListRaw()
+            val existingArtistByName = existingArtistsRaw.associateBy { it.name.trim().lowercase() }
+            val existingLocalAlbums = musicDao.getAllAlbumsList(emptyList(), false, 0)
+                .filter { it.id > 0L && it.id in localAlbumSongCounts }
+            val existingAlbumByKey = LinkedHashMap<String, AlbumEntity>().apply {
+                existingLocalAlbums.forEach { album ->
+                    putIfAbsent(albumLookupKey(album.title, album.artistName), album)
+                    album.albumArtist?.takeIf { it.isNotBlank() }?.let { albArt ->
+                        putIfAbsent(albumLookupKey(album.title, albArt), album)
+                    }
+                }
+            }
 
             val now = System.currentTimeMillis()
             val vibesEntities = mutableListOf<VibesSongEntity>()
@@ -177,11 +233,11 @@ class VibesRepository @Inject constructor(
             val albumBuilders = linkedMapOf<Long, MutableAlbumAccumulator>()
             val artistBuilders = linkedMapOf<Long, MutableArtistAccumulator>()
             val crossRefs = mutableListOf<SongArtistCrossRef>()
+            val existingCloudSongIds = existingSongsByIdSet(allExistingSongs)
 
             allTracks.distinctBy { it.spotifyId }.forEach { track ->
                 if (track.spotifyId.isBlank()) return@forEach
 
-                val albumMeta = albumInfoBySpotifyId[track.spotifyId]
                 val artistsList = track.artists.orEmpty()
                 val primaryArtistName = artistsList.firstOrNull()?.name?.ifBlank { null } ?: "Unknown Artist"
                 val combinedArtistName = artistsList
@@ -190,36 +246,86 @@ class VibesRepository @Inject constructor(
                     .joinToString(", ")
                     .ifBlank { primaryArtistName }
 
+                val albumMeta = resolveTrackAlbumMeta(track, fallbackAlbums)
                 val albumTitle = albumMeta?.albumName?.ifBlank { null } ?: "Vibes Singles"
                 val albumYear = parseYear(albumMeta?.releaseDate ?: track.releaseDate)
-                val artworkUrl = track.images?.firstOrNull()?.url
-                    ?: albumMeta?.artworkUrl
+                val artworkUrl = albumMeta?.artworkUrl?.takeIf { it.isNotBlank() }
+                    ?: track.images?.firstOrNull()?.url?.takeIf { it.isNotBlank() }
                     ?: artistsList.firstOrNull()?.images?.firstOrNull()?.url
 
+                val genre = artistsList.firstOrNull()?.genres?.firstOrNull()
+                val existing = existingLocalMatches[track.spotifyId]
+
+                val matchedLocalId = existing?.localSongId?.takeIf { it in localById }
+                    ?: findMatchingLocalSongId(
+                        trackTitle = track.name,
+                        primaryArtistName = primaryArtistName,
+                        combinedArtistName = combinedArtistName,
+                        durationMs = track.durationMs,
+                        localSummaries = localSummaries
+                    )
+
+                vibesEntities += VibesSongEntity(
+                    spotifyId = track.spotifyId,
+                    title = track.name,
+                    artist = combinedArtistName,
+                    album = albumTitle,
+                    durationMs = track.durationMs,
+                    trackNumber = track.trackNumber,
+                    discNumber = track.discNumber,
+                    year = albumYear,
+                    genre = genre,
+                    artworkUrl = artworkUrl,
+                    localSongId = matchedLocalId,
+                    dateAdded = existing?.dateAdded ?: now
+                )
+
                 val songId = syntheticTrackId(track.spotifyId)
-                val albumKey = "${albumTitle.lowercase()}::${primaryArtistName.lowercase()}"
-                val albumId = syntheticAlbumId(albumKey)
+
+                // Deduplicate: if this track already exists locally (downloaded or uploaded),
+                // preserve any cloud favorite/playlist entries on the local ID and omit the cloud row.
+                if (matchedLocalId != null) {
+                    if (songId in existingCloudSongIds) {
+                        migrateCloudUserStateToLocal(songId, matchedLocalId)
+                    }
+                    return@forEach
+                }
+
+                val existingAlbumMatch = existingAlbumByKey[albumLookupKey(albumTitle, primaryArtistName)]
+                val albumId = existingAlbumMatch?.id
+                    ?: syntheticAlbumId(albumMeta?.albumKey ?: albumLookupKey(albumTitle, primaryArtistName))
 
                 val artistRefs = mutableListOf<ArtistRef>()
                 if (artistsList.isEmpty()) {
-                    val artistId = syntheticArtistId(primaryArtistName)
+                    val existingArtist = existingArtistByName[primaryArtistName.trim().lowercase()]
+                    val artistId = existingArtist?.id ?: syntheticArtistId(primaryArtistName)
                     artistRefs += ArtistRef(id = artistId, name = primaryArtistName, isPrimary = true)
                     val acc = artistBuilders.getOrPut(artistId) {
-                        MutableArtistAccumulator(id = artistId, name = primaryArtistName, imageUrl = null)
+                        MutableArtistAccumulator(
+                            id = artistId,
+                            name = existingArtist?.name ?: primaryArtistName,
+                            imageUrl = existingArtist?.imageUrl,
+                            customImageUri = existingArtist?.customImageUri,
+                            baseSongIds = localArtistSongIdsByArtist[artistId]?.toSet() ?: emptySet()
+                        )
                     }
                     acc.songIds += songId
                     crossRefs += SongArtistCrossRef(songId = songId, artistId = artistId, isPrimary = true)
                 } else {
                     artistsList.forEachIndexed { index, artistDto ->
                         val cleanName = artistDto.name.trim().ifBlank { "Unknown Artist" }
-                        val artistId = syntheticArtistId(artistDto.spotifyId ?: cleanName)
+                        val existingArtist = existingArtistByName[cleanName.lowercase()]
+                        val artistId = existingArtist?.id
+                            ?: syntheticArtistId(artistDto.spotifyId ?: cleanName)
                         val isPrimary = index == 0
                         artistRefs += ArtistRef(id = artistId, name = cleanName, isPrimary = isPrimary)
                         val acc = artistBuilders.getOrPut(artistId) {
                             MutableArtistAccumulator(
                                 id = artistId,
-                                name = cleanName,
-                                imageUrl = artistDto.bestImageUrl()
+                                name = existingArtist?.name ?: cleanName,
+                                imageUrl = existingArtist?.imageUrl ?: artistDto.bestImageUrl(),
+                                customImageUri = existingArtist?.customImageUri,
+                                baseSongIds = localArtistSongIdsByArtist[artistId]?.toSet() ?: emptySet()
                             )
                         }
                         if (acc.imageUrl.isNullOrBlank()) {
@@ -234,36 +340,20 @@ class VibesRepository @Inject constructor(
                 val albumAcc = albumBuilders.getOrPut(albumId) {
                     MutableAlbumAccumulator(
                         id = albumId,
-                        title = albumTitle,
-                        artistName = primaryArtistName,
-                        artistId = primaryArtistId,
-                        artworkUrl = artworkUrl,
-                        year = albumYear,
-                        dateAdded = now
+                        title = existingAlbumMatch?.title ?: albumTitle,
+                        artistName = existingAlbumMatch?.artistName ?: primaryArtistName,
+                        artistId = existingAlbumMatch?.artistId ?: primaryArtistId,
+                        albumArtist = existingAlbumMatch?.albumArtist ?: primaryArtistName,
+                        artworkUrl = existingAlbumMatch?.albumArtUriString?.takeIf { it.isNotBlank() } ?: artworkUrl,
+                        year = existingAlbumMatch?.year?.takeIf { it > 0 } ?: albumYear,
+                        dateAdded = existingAlbumMatch?.dateAdded ?: now,
+                        baseSongCount = localAlbumSongCounts[albumId] ?: 0
                     )
                 }
                 if (albumAcc.artworkUrl.isNullOrBlank() && !artworkUrl.isNullOrBlank()) {
                     albumAcc.artworkUrl = artworkUrl
                 }
                 albumAcc.songCount += 1
-
-                val genre = artistsList.firstOrNull()?.genres?.firstOrNull()
-                val existing = existingLocalMatches[track.spotifyId]
-
-                vibesEntities += VibesSongEntity(
-                    spotifyId = track.spotifyId,
-                    title = track.name,
-                    artist = combinedArtistName,
-                    album = albumTitle,
-                    durationMs = track.durationMs,
-                    trackNumber = track.trackNumber,
-                    discNumber = track.discNumber,
-                    year = albumYear,
-                    genre = genre,
-                    artworkUrl = artworkUrl,
-                    localSongId = existing?.localSongId,
-                    dateAdded = existing?.dateAdded ?: now
-                )
 
                 unifiedSongs += SongEntity(
                     id = songId,
@@ -307,10 +397,10 @@ class VibesRepository @Inject constructor(
                     artistName = it.artistName,
                     artistId = it.artistId,
                     albumArtUriString = it.artworkUrl,
-                    songCount = it.songCount,
+                    songCount = it.baseSongCount + it.songCount,
                     dateAdded = it.dateAdded,
                     year = it.year,
-                    albumArtist = it.artistName
+                    albumArtist = it.albumArtist
                 )
             }
 
@@ -318,8 +408,9 @@ class VibesRepository @Inject constructor(
                 ArtistEntity(
                     id = it.id,
                     name = it.name,
-                    trackCount = it.songIds.size,
-                    imageUrl = it.imageUrl
+                    trackCount = (it.baseSongIds + it.songIds).size,
+                    imageUrl = it.imageUrl,
+                    customImageUri = it.customImageUri
                 )
             }
 
@@ -336,13 +427,13 @@ class VibesRepository @Inject constructor(
             _syncState.update {
                 it.copy(
                     isSyncing = false,
-                    statusMessage = "Synced ${unifiedSongs.size} songs from Vibes",
-                    processedCount = unifiedSongs.size,
-                    totalCount = unifiedSongs.size,
+                    statusMessage = "Synced ${vibesEntities.size} tracks from Vibes",
+                    processedCount = vibesEntities.size,
+                    totalCount = vibesEntities.size,
                     lastError = null
                 )
             }
-            Result.success(unifiedSongs.size)
+            Result.success(vibesEntities.size)
         } catch (e: Exception) {
             Timber.e(e, "Failed to sync Vibes library")
             val reason = e.localizedMessage?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
@@ -364,8 +455,26 @@ class VibesRepository @Inject constructor(
 
         _downloadingSpotifyIds.update { it + spotifyId }
         var insertedUri: Uri? = null
+        var tempAudioFile: File? = null
 
         try {
+            val cachedEntity = vibesDao.getBySpotifyId(spotifyId)
+            val cleanTitle = cachedEntity?.title?.takeIf { it.isNotBlank() } ?: song.title
+            val cleanArtist = cachedEntity?.artist?.takeIf { it.isNotBlank() } ?: song.displayArtist
+            val cleanAlbum = cachedEntity?.album?.takeIf { it.isNotBlank() && it != "Vibes Singles" }
+                ?: song.album.takeIf { it.isNotBlank() }
+                ?: cachedEntity?.album
+                ?: "Vibes Singles"
+            val cleanAlbumArtist = song.albumArtist?.takeIf { it.isNotBlank() }
+                ?: song.primaryArtist.name.takeIf { it.isNotBlank() }
+                ?: cleanArtist
+            val cleanGenre = cachedEntity?.genre ?: song.genre
+            val cleanTrackNumber = cachedEntity?.trackNumber?.takeIf { it > 0 } ?: song.trackNumber
+            val cleanDiscNumber = cachedEntity?.discNumber?.takeIf { it > 0 } ?: song.discNumber
+            val cleanYear = cachedEntity?.year?.takeIf { it > 0 } ?: song.year
+            val cleanArtworkUrl = cachedEntity?.artworkUrl?.takeIf { it.isNotBlank() }
+                ?: song.albumArtUriString
+
             val url = getDownloadUrl(spotifyId)
             val request = Request.Builder().url(url).get().build()
 
@@ -380,16 +489,55 @@ class VibesRepository @Inject constructor(
                     ?: song.mimeType?.takeIf { it.startsWith("audio/") }
                     ?: "audio/mpeg"
                 val extension = extensionForMime(mimeType)
-                val safeTitle = sanitizeFileName(song.title.ifBlank { spotifyId })
+                val safeTitle = sanitizeFileName(cleanTitle.ifBlank { spotifyId })
                 val displayName = "$safeTitle.$extension"
 
+                // 1. Download into a private temp file first so we can stamp clean Vibes tags
+                //    and cover art before MediaStore / SyncWorker indexes the file.
+                val downloadFile = File.createTempFile("vibes_dl_", ".$extension", context.cacheDir)
+                tempAudioFile = downloadFile
+                downloadFile.outputStream().use { output ->
+                    body.byteStream().use { input ->
+                        input.copyTo(output, bufferSize = 32 * 1024)
+                    }
+                }
+                if (downloadFile.length() == 0L) {
+                    throw IOException("Downloaded audio file is empty")
+                }
+
+                // 2. Fetch album cover art and write clean embedded metadata tags.
+                val artworkData = fetchArtworkBytes(cleanArtworkUrl)
+                writeCleanTagsToFile(
+                    audioFile = downloadFile,
+                    title = cleanTitle,
+                    artist = cleanArtist,
+                    album = cleanAlbum,
+                    albumArtist = cleanAlbumArtist,
+                    genre = cleanGenre,
+                    trackNumber = cleanTrackNumber,
+                    discNumber = cleanDiscNumber,
+                    year = cleanYear,
+                    artwork = artworkData
+                )
+
+                // 3. Publish cleanly tagged audio into public Music/Vibes via MediaStore.
                 val resolver = context.contentResolver
                 val values = ContentValues().apply {
                     put(MediaStore.Audio.Media.DISPLAY_NAME, displayName)
                     put(MediaStore.Audio.Media.MIME_TYPE, mimeType)
-                    put(MediaStore.Audio.Media.TITLE, song.title)
-                    put(MediaStore.Audio.Media.ARTIST, song.displayArtist)
-                    put(MediaStore.Audio.Media.ALBUM, song.album)
+                    put(MediaStore.Audio.Media.TITLE, cleanTitle)
+                    put(MediaStore.Audio.Media.ARTIST, cleanArtist)
+                    put(MediaStore.Audio.Media.ALBUM, cleanAlbum)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        put(MediaStore.Audio.Media.ALBUM_ARTIST, cleanAlbumArtist)
+                    }
+                    if (cleanTrackNumber > 0) {
+                        val encodedTrack = ((cleanDiscNumber ?: 0) * 1000) + cleanTrackNumber
+                        put(MediaStore.Audio.Media.TRACK, encodedTrack)
+                    }
+                    if (cleanYear > 0) {
+                        put(MediaStore.Audio.Media.YEAR, cleanYear)
+                    }
                     put(
                         MediaStore.Audio.Media.RELATIVE_PATH,
                         "${Environment.DIRECTORY_MUSIC}/$DOWNLOAD_SUBFOLDER"
@@ -402,7 +550,7 @@ class VibesRepository @Inject constructor(
                 insertedUri = targetUri
 
                 resolver.openOutputStream(targetUri)?.use { output ->
-                    body.byteStream().use { input ->
+                    downloadFile.inputStream().use { input ->
                         input.copyTo(output, bufferSize = 32 * 1024)
                     }
                 } ?: throw IOException("Failed to open MediaStore output stream")
@@ -411,6 +559,53 @@ class VibesRepository @Inject constructor(
                     put(MediaStore.Audio.Media.IS_PENDING, 0)
                 }
                 resolver.update(targetUri, publishValues, null, null)
+
+                val mediaInfo = queryPublishedMediaInfo(targetUri)
+                if (!mediaInfo?.filePath.isNullOrBlank()) {
+                    MediaScannerConnection.scanFile(
+                        context,
+                        arrayOf(mediaInfo!!.filePath),
+                        arrayOf(mimeType),
+                        null
+                    )
+                }
+
+                val localSongId = mediaInfo?.id ?: runCatching { ContentUris.parseId(targetUri) }.getOrNull()
+                if (localSongId != null && localSongId > 0L) {
+                    val updatedEntity = (cachedEntity ?: VibesSongEntity(
+                        spotifyId = spotifyId,
+                        title = cleanTitle,
+                        artist = cleanArtist,
+                        album = cleanAlbum,
+                        durationMs = song.duration,
+                        trackNumber = cleanTrackNumber,
+                        discNumber = cleanDiscNumber,
+                        year = cleanYear,
+                        genre = cleanGenre,
+                        artworkUrl = cleanArtworkUrl
+                    )).copy(localSongId = localSongId)
+                    vibesDao.upsertSong(updatedEntity)
+
+                    replaceCloudSongWithDownloadedLocal(
+                        cloudSpotifyId = spotifyId,
+                        localSongId = localSongId,
+                        contentUri = targetUri,
+                        filePath = mediaInfo?.filePath.orEmpty(),
+                        mediaStoreAlbumId = mediaInfo?.albumId,
+                        title = cleanTitle,
+                        artistName = cleanArtist,
+                        albumName = cleanAlbum,
+                        albumArtist = cleanAlbumArtist,
+                        durationMs = song.duration,
+                        genre = cleanGenre,
+                        trackNumber = cleanTrackNumber,
+                        discNumber = cleanDiscNumber,
+                        year = cleanYear,
+                        mimeType = mimeType,
+                        songArtists = song.artists,
+                        fallbackArtworkUri = cleanArtworkUrl
+                    )
+                }
 
                 WorkManager.getInstance(context).enqueue(SyncWorker.incrementalSyncWork())
                 Result.success(targetUri)
@@ -422,6 +617,7 @@ class VibesRepository @Inject constructor(
             Timber.e(e, "Failed to download Vibes track $spotifyId")
             Result.failure(e)
         } finally {
+            runCatching { tempAudioFile?.delete() }
             _downloadingSpotifyIds.update { it - spotifyId }
         }
     }
@@ -445,6 +641,7 @@ class VibesRepository @Inject constructor(
             val check = apiService.checkBackup("$baseUrl/api/tracks/checkbackup/${Uri.encode(trackMetadata.spotifyId)}")
             if (check.isUploaded) {
                 vibesDao.upsertSong(trackMetadata.toVibesSongEntity(localSongId = localId))
+                removeCloudDuplicateIfPresent(trackMetadata.spotifyId, localId)
                 return@withContext Result.success(VibesBackupOutcome.AlreadyBackedUp)
             }
 
@@ -472,6 +669,7 @@ class VibesRepository @Inject constructor(
             }
 
             vibesDao.upsertSong(trackMetadata.toVibesSongEntity(localSongId = localId))
+            removeCloudDuplicateIfPresent(trackMetadata.spotifyId)
             Result.success(VibesBackupOutcome.Uploaded)
         } catch (e: Exception) {
             Timber.e(e, "Failed to back up song '${song.title}' to Vibes")
@@ -573,6 +771,433 @@ class VibesRepository @Inject constructor(
         }
     }
 
+    private suspend fun removeCloudDuplicateIfPresent(spotifyId: String, localSongId: Long?) {
+        val syntheticId = syntheticTrackId(spotifyId)
+        val cloudSong = musicDao.getSongByIdOnce(syntheticId) ?: return
+        if (cloudSong.sourceType == SourceType.VIBES) {
+            if (localSongId != null) {
+                migrateCloudUserStateToLocal(syntheticId, localSongId)
+            }
+            musicDao.incrementalSyncMusicData(
+                songs = emptyList(),
+                albums = emptyList(),
+                artists = emptyList(),
+                crossRefs = emptyList(),
+                deletedSongIds = listOf(syntheticId)
+            )
+        }
+    }
+
+    private fun existingSongsByIdSet(songs: List<SongEntity>): Set<Long> =
+        songs.asSequence().filter { it.sourceType == SourceType.VIBES }.mapTo(HashSet()) { it.id }
+
+    private suspend fun migrateCloudUserStateToLocal(cloudSongId: Long, localSongId: Long): Boolean {
+        val wasFavInTable = favoritesDao.isFavorite(cloudSongId) == true
+        val wasFavInSong = musicDao.getSongByIdOnce(cloudSongId)?.isFavorite == true
+        val wasFavorite = wasFavInTable || wasFavInSong
+        if (wasFavorite) {
+            favoritesDao.setFavorite(FavoritesEntity(songId = localSongId, isFavorite = true))
+            favoritesDao.removeFavorite(cloudSongId)
+            musicDao.setFavoriteStatus(localSongId, true)
+        }
+        runCatching {
+            localPlaylistDao.replaceSongId(cloudSongId.toString(), localSongId.toString())
+        }.onFailure { error ->
+            Timber.w(error, "Failed to migrate playlist references from $cloudSongId to $localSongId")
+        }
+        return wasFavorite
+    }
+
+    private suspend fun replaceCloudSongWithDownloadedLocal(
+        cloudSpotifyId: String,
+        localSongId: Long,
+        contentUri: Uri,
+        filePath: String,
+        mediaStoreAlbumId: Long?,
+        title: String,
+        artistName: String,
+        albumName: String,
+        albumArtist: String,
+        durationMs: Long,
+        genre: String?,
+        trackNumber: Int,
+        discNumber: Int?,
+        year: Int,
+        mimeType: String,
+        songArtists: List<ArtistRef>,
+        fallbackArtworkUri: String?
+    ) {
+        val syntheticId = syntheticTrackId(cloudSpotifyId)
+        val wasFavorite = migrateCloudUserStateToLocal(syntheticId, localSongId)
+        val now = System.currentTimeMillis()
+
+        val parentDir = filePath.takeIf { it.isNotBlank() }?.let { File(it).parent }
+            ?: "${Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC).absolutePath}/$DOWNLOAD_SUBFOLDER"
+
+        val existingArtists = musicDao.getAllArtistsListRaw()
+        val existingArtistByName = existingArtists.associateBy { it.name.trim().lowercase() }
+        var nextNewArtistId = (existingArtists.maxOfOrNull { it.id.coerceAtLeast(0L) } ?: 0L) + 1L
+
+        val parsedArtistNames = if (songArtists.isNotEmpty()) {
+            songArtists.map { it.name.trim() }.filter { it.isNotBlank() }
+        } else {
+            artistName.split(',').map { it.trim() }.filter { it.isNotBlank() }
+        }.ifEmpty { listOf("Unknown Artist") }
+
+        val resolvedArtists = mutableListOf<ArtistEntity>()
+        val resolvedRefs = mutableListOf<ArtistRef>()
+        val resolvedCrossRefs = mutableListOf<SongArtistCrossRef>()
+
+        parsedArtistNames.forEachIndexed { index, rawName ->
+            val cleanName = rawName.ifBlank { "Unknown Artist" }
+            val matchedExisting = existingArtistByName[cleanName.lowercase()]
+            val artistId = matchedExisting?.id ?: nextNewArtistId++
+            val isPrimary = index == 0
+            resolvedRefs += ArtistRef(
+                id = artistId,
+                name = matchedExisting?.name ?: cleanName,
+                isPrimary = isPrimary
+            )
+            resolvedCrossRefs += SongArtistCrossRef(
+                songId = localSongId,
+                artistId = artistId,
+                isPrimary = isPrimary
+            )
+            resolvedArtists += ArtistEntity(
+                id = artistId,
+                name = matchedExisting?.name ?: cleanName,
+                trackCount = 0, // populated from exact song count below
+                imageUrl = matchedExisting?.imageUrl,
+                customImageUri = matchedExisting?.customImageUri
+            )
+        }
+
+        val primaryArtist = resolvedRefs.first()
+        val existingAlbums = musicDao.getAllAlbumsList(emptyList(), false, 0)
+        val existingAlbum = existingAlbums.firstOrNull {
+            it.id == mediaStoreAlbumId ||
+                (it.id > 0L && it.title.trim().equals(albumName.trim(), ignoreCase = true) &&
+                    (it.artistName.trim().equals(albumArtist.trim(), ignoreCase = true) ||
+                        it.albumArtist?.trim().equals(albumArtist.trim(), ignoreCase = true)))
+        }
+        val finalAlbumId = existingAlbum?.id
+            ?: mediaStoreAlbumId?.takeIf { it > 0L }
+            ?: localSongId
+
+        val allSongsNow = musicDao.getAllSongsList()
+        val allCrossRefsNow = musicDao.getAllSongArtistCrossRefsList()
+
+        val albumSongCount = allSongsNow.count {
+            it.albumId == finalAlbumId && it.id != syntheticId && it.id != localSongId
+        } + 1
+
+        val finalArtistEntities = resolvedArtists.distinctBy { it.id }.map { artist ->
+            val exactCount = allCrossRefsNow
+                .asSequence()
+                .filter { it.artistId == artist.id && it.songId != syntheticId && it.songId != localSongId }
+                .map { it.songId }
+                .distinct()
+                .count() + 1
+            artist.copy(trackCount = exactCount)
+        }
+
+        val artUriString = if (filePath.isNotBlank()) {
+            LocalArtworkUri.buildSongUri(localSongId)
+        } else {
+            fallbackArtworkUri
+        }
+
+        val albumEntity = AlbumEntity(
+            id = finalAlbumId,
+            title = existingAlbum?.title ?: albumName,
+            artistName = existingAlbum?.artistName ?: albumArtist,
+            artistId = existingAlbum?.artistId ?: primaryArtist.id,
+            albumArtUriString = existingAlbum?.albumArtUriString?.takeIf { it.isNotBlank() } ?: artUriString,
+            songCount = albumSongCount,
+            dateAdded = existingAlbum?.dateAdded ?: now,
+            year = existingAlbum?.year?.takeIf { it > 0 } ?: year,
+            albumArtist = existingAlbum?.albumArtist ?: albumArtist
+        )
+
+        val localSong = SongEntity(
+            id = localSongId,
+            title = title,
+            artistName = artistName,
+            artistId = primaryArtist.id,
+            albumArtist = albumArtist,
+            albumName = albumName,
+            albumId = finalAlbumId,
+            contentUriString = contentUri.toString(),
+            albumArtUriString = artUriString,
+            duration = durationMs,
+            genre = genre,
+            filePath = filePath,
+            parentDirectoryPath = parentDir,
+            trackNumber = trackNumber,
+            discNumber = discNumber,
+            year = year,
+            dateAdded = now,
+            isFavorite = wasFavorite,
+            mimeType = mimeType,
+            artistsJson = serializeArtistRefs(resolvedRefs),
+            sourceType = SourceType.LOCAL
+        )
+
+        musicDao.incrementalSyncMusicData(
+            songs = listOf(localSong),
+            albums = listOf(albumEntity),
+            artists = finalArtistEntities,
+            crossRefs = resolvedCrossRefs.distinctBy { it.songId to it.artistId },
+            deletedSongIds = listOf(syntheticId)
+        )
+    }
+
+    private fun fetchArtworkBytes(artworkUrl: String?): DownloadedArtwork? {
+        val url = artworkUrl?.trim()?.takeIf {
+            it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true)
+        } ?: return null
+
+        return runCatching {
+            val req = Request.Builder().url(url).get().build()
+            transferClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                val bytes = resp.body?.bytes()?.takeIf { it.isNotEmpty() } ?: return@use null
+                val mime = resp.header("Content-Type")
+                    ?.substringBefore(';')
+                    ?.takeIf { it.startsWith("image/") }
+                    ?: "image/jpeg"
+                DownloadedArtwork(bytes = bytes, mimeType = mime)
+            }
+        }.getOrNull()
+    }
+
+    private fun writeCleanTagsToFile(
+        audioFile: File,
+        title: String,
+        artist: String,
+        album: String,
+        albumArtist: String,
+        genre: String?,
+        trackNumber: Int,
+        discNumber: Int?,
+        year: Int,
+        artwork: DownloadedArtwork?
+    ) {
+        val tagLibOk = runCatching {
+            val existing = ParcelFileDescriptor.open(audioFile, ParcelFileDescriptor.MODE_READ_ONLY).use { fd ->
+                TagLib.getMetadata(fd.detachFd())
+            }
+            val map = HashMap<String, Array<String>>().apply {
+                existing?.propertyMap.orEmpty().forEach { (key, value) ->
+                    if (key.startsWith("REPLAYGAIN_", ignoreCase = true) ||
+                        key.equals("LYRICS", ignoreCase = true) ||
+                        key.equals("UNSYNCEDLYRICS", ignoreCase = true)
+                    ) {
+                        put(key, value)
+                    }
+                }
+                put("TITLE", arrayOf(title))
+                put("ARTIST", arrayOf(artist))
+                put("ALBUM", arrayOf(album))
+                if (albumArtist.isNotBlank()) {
+                    put("ALBUMARTIST", arrayOf(albumArtist))
+                }
+                if (!genre.isNullOrBlank()) {
+                    put("GENRE", arrayOf(genre))
+                }
+                if (trackNumber > 0) {
+                    put("TRACKNUMBER", arrayOf(trackNumber.toString()))
+                }
+                if (discNumber != null && discNumber > 0) {
+                    put("DISCNUMBER", arrayOf(discNumber.toString()))
+                }
+                if (year > 0) {
+                    put("DATE", arrayOf(year.toString()))
+                }
+            }
+
+            val savedProps = ParcelFileDescriptor.open(audioFile, ParcelFileDescriptor.MODE_READ_WRITE).use { fd ->
+                TagLib.savePropertyMap(fd.detachFd(), map)
+            }
+            val savedPics = if (artwork != null) {
+                val pic = Picture(
+                    data = artwork.bytes,
+                    description = "Front Cover",
+                    pictureType = "Front Cover",
+                    mimeType = artwork.mimeType
+                )
+                ParcelFileDescriptor.open(audioFile, ParcelFileDescriptor.MODE_READ_WRITE).use { fd ->
+                    TagLib.savePictures(fd.detachFd(), arrayOf(pic))
+                }
+            } else {
+                true
+            }
+            savedProps && savedPics
+        }.getOrDefault(false)
+
+        if (tagLibOk) {
+            runCatching {
+                RandomAccessFile(audioFile, "rw").use { it.fd.sync() }
+            }
+            return
+        }
+
+        // JAudioTagger fallback when TagLib cannot modify or attach artwork
+        runCatching {
+            val jAudioFile = AudioFileIO.read(audioFile)
+            val tag = jAudioFile.tag ?: jAudioFile.createDefaultTag().also { jAudioFile.tag = it }
+            runCatching { tag.deleteField(FieldKey.COMMENT) }
+            tag.setField(FieldKey.TITLE, title)
+            tag.setField(FieldKey.ARTIST, artist)
+            tag.setField(FieldKey.ALBUM, album)
+            if (albumArtist.isNotBlank()) {
+                tag.setField(FieldKey.ALBUM_ARTIST, albumArtist)
+            }
+            if (!genre.isNullOrBlank()) {
+                tag.setField(FieldKey.GENRE, genre)
+            }
+            if (trackNumber > 0) {
+                tag.setField(FieldKey.TRACK, trackNumber.toString())
+            }
+            if (discNumber != null && discNumber > 0) {
+                tag.setField(FieldKey.DISC_NO, discNumber.toString())
+            }
+            if (year > 0) {
+                tag.setField(FieldKey.YEAR, year.toString())
+            }
+
+            if (artwork != null) {
+                runCatching { tag.deleteArtworkField() }
+                val androidArt = AndroidArtwork()
+                androidArt.binaryData = artwork.bytes
+                androidArt.mimeType = artwork.mimeType
+                androidArt.pictureType = 3
+                val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeByteArray(artwork.bytes, 0, artwork.bytes.size, opts)
+                androidArt.width = opts.outWidth
+                androidArt.height = opts.outHeight
+                tag.setField(androidArt)
+            }
+            jAudioFile.commit()
+        }.onFailure { error ->
+            Timber.w(error, "Failed to embed clean Vibes tags into downloaded file")
+        }
+    }
+
+    private fun queryPublishedMediaInfo(uri: Uri): PublishedMediaInfo? {
+        val projection = arrayOf(
+            MediaStore.Audio.Media._ID,
+            MediaStore.Audio.Media.DATA,
+            MediaStore.Audio.Media.ALBUM_ID
+        )
+        return runCatching {
+            context.contentResolver.query(uri, projection, null, null, null)?.use { cursor ->
+                if (!cursor.moveToFirst()) return@use null
+                val id = cursor.getLong(cursor.getColumnIndexOrThrow(MediaStore.Audio.Media._ID))
+                val data = cursor.getString(cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DATA))
+                val albumId = cursor.getLong(cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ALBUM_ID))
+                PublishedMediaInfo(id = id, filePath = data, albumId = albumId)
+            }
+        }.getOrNull()
+    }
+
+    private fun findMatchingLocalSongId(
+        trackTitle: String,
+        primaryArtistName: String,
+        combinedArtistName: String,
+        durationMs: Long,
+        localSummaries: List<SongSummary>
+    ): Long? {
+        val targetTitle = normalizeTrackTitle(trackTitle)
+        if (targetTitle.isBlank()) return null
+
+        val targetArtists = buildSet {
+            addAll(splitArtistsNormalized(primaryArtistName))
+            addAll(splitArtistsNormalized(combinedArtistName))
+        }
+
+        fun matchesArtist(localArtistName: String): Boolean {
+            if (targetArtists.isEmpty()) return true
+            val localArtists = splitArtistsNormalized(localArtistName)
+            return localArtists.any { la ->
+                targetArtists.any { ta -> la == ta || la.contains(ta) || ta.contains(la) }
+            }
+        }
+
+        localSummaries.firstOrNull { local ->
+            val localTitle = normalizeTrackTitle(local.title)
+            if (localTitle != targetTitle) return@firstOrNull false
+            if (!matchesArtist(local.artistName)) return@firstOrNull false
+            if (durationMs > 0L && local.duration > 0L) {
+                kotlin.math.abs(local.duration - durationMs) <= DURATION_MATCH_TOLERANCE_MS
+            } else {
+                true
+            }
+        }?.let { return it.id }
+
+        val targetCoreTitle = stripTitleFeaturingAndTags(trackTitle)
+        if (targetCoreTitle.isBlank()) return null
+
+        return localSummaries.firstOrNull { local ->
+            val localCoreTitle = stripTitleFeaturingAndTags(local.title)
+            if (localCoreTitle != targetCoreTitle) return@firstOrNull false
+            if (!matchesArtist(local.artistName)) return@firstOrNull false
+            durationMs > 0L && local.duration > 0L &&
+                kotlin.math.abs(local.duration - durationMs) <= 4_000L
+        }?.id
+    }
+
+    private fun normalizeTrackTitle(raw: String): String {
+        return raw.substringBefore('|')
+            .lowercase()
+            .replace(Regex("""\s+"""), " ")
+            .trim()
+    }
+
+    private fun stripTitleFeaturingAndTags(raw: String): String {
+        return raw.substringBefore('|')
+            .replace(Regex("""\[[^\]]*]"""), " ")
+            .replace(Regex("""\(\s*(?:feat|ft|featuring)\.?\b[^)]*\)""", RegexOption.IGNORE_CASE), " ")
+            .lowercase()
+            .replace(Regex("""\s+"""), " ")
+            .trim()
+    }
+
+    private fun splitArtistsNormalized(raw: String): Set<String> {
+        return raw.split(',', '&', ';', '/')
+            .map { it.trim().lowercase() }
+            .filter { it.isNotBlank() && it != "unknown artist" }
+            .toSet()
+    }
+
+    private fun resolveTrackAlbumMeta(
+        track: VibesTrackDto,
+        fallback: FallbackAlbumLookup
+    ): TrackAlbumMeta? {
+        track.album?.takeIf { it.name.isNotBlank() }?.let { album ->
+            val key = album.spotifyId?.takeIf { it.isNotBlank() }
+                ?: album.id.takeIf { it > 0L }?.toString()
+            return TrackAlbumMeta(
+                albumKey = key?.let { "spotify:$it" },
+                albumName = album.name,
+                releaseDate = album.releaseDate,
+                artworkUrl = album.images?.firstOrNull()?.url
+            )
+        }
+
+        fallback.bySpotifyId[track.spotifyId]?.let { return it }
+
+        val trackArt = track.images?.firstOrNull()?.url?.takeIf { it.isNotBlank() }
+        val trackRelease = track.releaseDate?.trim().orEmpty()
+        if (trackArt != null) {
+            track.artists.orEmpty().forEach { artist ->
+                fallback.byArtistArtKey[artistArtKey(artist.id, trackArt, trackRelease)]?.let { return it }
+                fallback.byArtistArtKey[artistArtKey(artist.id, trackArt, "")]?.let { return it }
+            }
+        }
+        return null
+    }
+
     private suspend fun resolveSpotifyMetadata(baseUrl: String, song: Song): VibesTrackDto? {
         val queries = buildList {
             val combined = listOf(song.title, song.displayArtist)
@@ -598,37 +1223,61 @@ class VibesRepository @Inject constructor(
         return null
     }
 
-    private suspend fun fetchAlbumLookup(baseUrl: String): Map<String, TrackAlbumMeta> {
-        val result = mutableMapOf<String, TrackAlbumMeta>()
-        runCatching {
-            val artists = apiService.getArtists("$baseUrl/api/tracks/artists")
-            val seenAlbumIds = mutableSetOf<Long>()
-            for (artist in artists) {
-                if (artist.id <= 0L) continue
-                val albums = runCatching {
-                    apiService.getArtistAlbums("$baseUrl/api/tracks/artist/${artist.id}/albums")
-                }.getOrDefault(emptyList())
+    private suspend fun fetchAlbumLookup(
+        baseUrl: String,
+        tracksNeedingAlbum: List<VibesTrackDto>
+    ): FallbackAlbumLookup {
+        val bySpotifyId = mutableMapOf<String, TrackAlbumMeta>()
+        val byArtistArtKey = mutableMapOf<String, TrackAlbumMeta>()
+        val neededArtistIds = tracksNeedingAlbum
+            .flatMap { it.artists.orEmpty() }
+            .mapNotNull { it.id.takeIf { id -> id > 0L } }
+            .toSet()
 
-                for (album in albums) {
-                    if (album.id <= 0L || !seenAlbumIds.add(album.id)) continue
+        if (neededArtistIds.isEmpty()) {
+            return FallbackAlbumLookup(bySpotifyId, byArtistArtKey)
+        }
+
+        val seenAlbumIds = mutableSetOf<Long>()
+        for (artistId in neededArtistIds) {
+            val albums = runCatching {
+                apiService.getArtistAlbums("$baseUrl/api/tracks/artist/$artistId/albums")
+            }.getOrDefault(emptyList())
+
+            for (album in albums) {
+                if (album.id <= 0L || album.name.isBlank()) continue
+                val art = album.images?.firstOrNull()?.url?.takeIf { it.isNotBlank() }
+                val albumKey = album.spotifyId?.takeIf { it.isNotBlank() } ?: album.id.toString()
+                val meta = TrackAlbumMeta(
+                    albumKey = "spotify:$albumKey",
+                    albumName = album.name,
+                    releaseDate = album.releaseDate,
+                    artworkUrl = art
+                )
+
+                if (art != null) {
+                    val rel = album.releaseDate?.trim().orEmpty()
+                    if (rel.isNotEmpty()) {
+                        byArtistArtKey.putIfAbsent(artistArtKey(artistId, art, rel), meta)
+                    }
+                    byArtistArtKey.putIfAbsent(artistArtKey(artistId, art, ""), meta)
+                }
+
+                if (seenAlbumIds.add(album.id)) {
                     val albumTracks = runCatching {
                         apiService.getAlbumTracks("$baseUrl/api/tracks/album/${album.id}")
                     }.getOrDefault(emptyList())
 
-                    val art = album.images?.firstOrNull()?.url
                     for (t in albumTracks) {
                         if (t.spotifyId.isNotBlank()) {
-                            result[t.spotifyId] = TrackAlbumMeta(
-                                albumName = album.name,
-                                releaseDate = album.releaseDate,
-                                artworkUrl = art
-                            )
+                            bySpotifyId[t.spotifyId] = meta
                         }
                     }
                 }
             }
         }
-        return result
+
+        return FallbackAlbumLookup(bySpotifyId, byArtistArtKey)
     }
 
     private fun resolveUploadSourceFile(song: Song): UploadSource? {
@@ -667,17 +1316,21 @@ class VibesRepository @Inject constructor(
 
     private fun VibesTrackDto.toVibesSongEntity(localSongId: Long?): VibesSongEntity {
         val artistNames = artists.orEmpty().map { it.name.trim() }.filter { it.isNotEmpty() }
+        val resolvedAlbum = album?.name?.takeIf { it.isNotBlank() } ?: "Vibes Singles"
+        val resolvedYear = parseYear(album?.releaseDate ?: releaseDate)
+        val resolvedArtwork = album?.images?.firstOrNull()?.url?.takeIf { it.isNotBlank() }
+            ?: images?.firstOrNull()?.url
         return VibesSongEntity(
             spotifyId = spotifyId,
             title = name,
             artist = artistNames.joinToString(", ").ifBlank { "Unknown Artist" },
-            album = "Vibes Library",
+            album = resolvedAlbum,
             durationMs = durationMs,
             trackNumber = trackNumber,
             discNumber = discNumber,
-            year = parseYear(releaseDate),
+            year = resolvedYear,
             genre = artists?.firstOrNull()?.genres?.firstOrNull(),
-            artworkUrl = images?.firstOrNull()?.url,
+            artworkUrl = resolvedArtwork,
             localSongId = localSongId
         )
     }
@@ -687,6 +1340,12 @@ class VibesRepository @Inject constructor(
 
     private fun parseYear(releaseDate: String?): Int =
         releaseDate?.take(4)?.toIntOrNull() ?: 0
+
+    private fun albumLookupKey(title: String, artist: String): String =
+        "${title.trim().lowercase()}::${artist.trim().lowercase()}"
+
+    private fun artistArtKey(artistId: Long, artUrl: String, releaseDate: String): String =
+        "$artistId|${artUrl.trim()}|${releaseDate.trim()}"
 
     private fun sanitizeFileName(raw: String): String =
         raw.replace(Regex("""[\\/:*?"<>|]+"""), "_").trim().ifBlank { "track" }
@@ -718,7 +1377,17 @@ class VibesRepository @Inject constructor(
 
     private data class UploadSource(val file: File, val isTemporary: Boolean)
 
+    private data class DownloadedArtwork(val bytes: ByteArray, val mimeType: String)
+
+    private data class PublishedMediaInfo(val id: Long, val filePath: String?, val albumId: Long?)
+
+    private data class FallbackAlbumLookup(
+        val bySpotifyId: Map<String, TrackAlbumMeta>,
+        val byArtistArtKey: Map<String, TrackAlbumMeta>
+    )
+
     private data class TrackAlbumMeta(
+        val albumKey: String?,
         val albumName: String,
         val releaseDate: String?,
         val artworkUrl: String?
@@ -729,9 +1398,11 @@ class VibesRepository @Inject constructor(
         val title: String,
         val artistName: String,
         val artistId: Long,
+        val albumArtist: String?,
         var artworkUrl: String?,
         val year: Int,
         val dateAdded: Long,
+        val baseSongCount: Int = 0,
         var songCount: Int = 0
     )
 
@@ -739,6 +1410,8 @@ class VibesRepository @Inject constructor(
         val id: Long,
         val name: String,
         var imageUrl: String?,
+        val customImageUri: String?,
+        val baseSongIds: Set<Long> = emptySet(),
         val songIds: MutableSet<Long> = mutableSetOf()
     )
 }

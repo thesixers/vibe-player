@@ -62,6 +62,33 @@ interface LocalPlaylistDao {
         upsertPlaylistSongs(rows)
     }
 
+    @Query("DELETE FROM playlist_songs WHERE song_id = :songId")
+    suspend fun deleteSongReferences(songId: String)
+
+    @Query("SELECT * FROM playlist_songs WHERE song_id = :songId")
+    suspend fun getPlaylistEntriesForSong(songId: String): List<PlaylistSongEntity>
+
+    @Query("SELECT EXISTS(SELECT 1 FROM playlist_songs WHERE playlist_id = :playlistId AND song_id = :songId)")
+    suspend fun isSongInPlaylist(playlistId: String, songId: String): Boolean
+
+    @Transaction
+    suspend fun replaceSongId(oldSongId: String, newSongId: String) {
+        if (oldSongId == newSongId) return
+        val oldEntries = getPlaylistEntriesForSong(oldSongId)
+        if (oldEntries.isEmpty()) return
+        val toInsert = oldEntries.mapNotNull { entry ->
+            if (isSongInPlaylist(entry.playlistId, newSongId)) {
+                null
+            } else {
+                entry.copy(songId = newSongId)
+            }
+        }
+        deleteSongReferences(oldSongId)
+        if (toInsert.isNotEmpty()) {
+            upsertPlaylistSongs(toInsert)
+        }
+    }
+
     @Transaction
     suspend fun replaceAllPlaylistsTransactional(playlists: List<Pair<PlaylistEntity, List<String>>>) {
         clearAllPlaylistSongs()
