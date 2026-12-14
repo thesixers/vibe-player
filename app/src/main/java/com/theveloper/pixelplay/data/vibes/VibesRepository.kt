@@ -669,7 +669,7 @@ class VibesRepository @Inject constructor(
             }
 
             vibesDao.upsertSong(trackMetadata.toVibesSongEntity(localSongId = localId))
-            removeCloudDuplicateIfPresent(trackMetadata.spotifyId)
+            removeCloudDuplicateIfPresent(trackMetadata.spotifyId, localId)
             Result.success(VibesBackupOutcome.Uploaded)
         } catch (e: Exception) {
             Timber.e(e, "Failed to back up song '${song.title}' to Vibes")
