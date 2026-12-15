@@ -717,11 +717,13 @@ fun SongPickerEmptyState(
             StorageFilter.ALL -> Triple(R.drawable.round_favorite_24, R.string.library_empty_liked_all_title, R.string.library_empty_liked_all_subtitle)
             StorageFilter.OFFLINE -> Triple(R.drawable.round_favorite_24, R.string.library_empty_liked_offline_title, R.string.library_empty_liked_offline_subtitle)
             StorageFilter.ONLINE -> Triple(R.drawable.round_favorite_24, R.string.library_empty_liked_online_title, R.string.library_empty_liked_online_subtitle)
+            StorageFilter.UNRESOLVED -> Triple(R.drawable.round_favorite_24, R.string.library_empty_liked_unresolved_title, R.string.library_empty_liked_unresolved_subtitle)
         }
         else -> when (storageFilter) {
             StorageFilter.ALL -> Triple(R.drawable.rounded_music_off_24, R.string.library_empty_songs_all_title, R.string.library_empty_songs_all_subtitle)
             StorageFilter.OFFLINE -> Triple(R.drawable.rounded_music_off_24, R.string.library_empty_songs_offline_title, R.string.library_empty_songs_offline_subtitle)
             StorageFilter.ONLINE -> Triple(R.drawable.rounded_music_off_24, R.string.library_empty_songs_online_title, R.string.library_empty_songs_online_subtitle)
+            StorageFilter.UNRESOLVED -> Triple(R.drawable.rounded_music_off_24, R.string.library_empty_songs_unresolved_title, R.string.library_empty_songs_unresolved_subtitle)
         }
     }
 

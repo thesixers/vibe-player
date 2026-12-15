@@ -1927,7 +1927,8 @@ class PlayerViewModel @Inject constructor(
         val next = when (current) {
             com.theveloper.pixelplay.data.model.StorageFilter.ALL -> com.theveloper.pixelplay.data.model.StorageFilter.ONLINE
             com.theveloper.pixelplay.data.model.StorageFilter.ONLINE -> com.theveloper.pixelplay.data.model.StorageFilter.OFFLINE
-            com.theveloper.pixelplay.data.model.StorageFilter.OFFLINE -> com.theveloper.pixelplay.data.model.StorageFilter.ALL
+            com.theveloper.pixelplay.data.model.StorageFilter.OFFLINE -> com.theveloper.pixelplay.data.model.StorageFilter.UNRESOLVED
+            com.theveloper.pixelplay.data.model.StorageFilter.UNRESOLVED -> com.theveloper.pixelplay.data.model.StorageFilter.ALL
         }
         setStorageFilter(next)
     }

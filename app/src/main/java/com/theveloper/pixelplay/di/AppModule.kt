@@ -29,6 +29,7 @@ import com.theveloper.pixelplay.data.database.PixelPlayDatabase
 import com.theveloper.pixelplay.data.database.SearchHistoryDao
 import com.theveloper.pixelplay.data.database.TransitionDao
 import com.theveloper.pixelplay.data.database.VibesDao
+import com.theveloper.pixelplay.data.database.VibesLocalSyncCacheDao
 import com.theveloper.pixelplay.data.preferences.UserPreferencesRepository
 import com.theveloper.pixelplay.data.preferences.PlaylistPreferencesRepository
 import com.theveloper.pixelplay.data.preferences.dataStore
@@ -166,7 +167,8 @@ object AppModule {
             PixelPlayDatabase.MIGRATION_39_40,
             PixelPlayDatabase.MIGRATION_40_41,
             PixelPlayDatabase.MIGRATION_41_42,
-            PixelPlayDatabase.MIGRATION_42_43
+            PixelPlayDatabase.MIGRATION_42_43,
+            PixelPlayDatabase.MIGRATION_43_44
         )
             .addCallback(PixelPlayDatabase.createRuntimeArtifactsCallback())
             .setJournalMode(RoomDatabase.JournalMode.WRITE_AHEAD_LOGGING)
@@ -227,6 +229,12 @@ object AppModule {
     @Provides
     fun provideVibesDao(database: PixelPlayDatabase): VibesDao {
         return database.vibesDao()
+    }
+
+    @Singleton
+    @Provides
+    fun provideVibesLocalSyncCacheDao(database: PixelPlayDatabase): VibesLocalSyncCacheDao {
+        return database.vibesLocalSyncCacheDao()
     }
 
     @Singleton

@@ -39,6 +39,7 @@ import androidx.compose.material.icons.rounded.Shuffle
 import androidx.compose.material.icons.rounded.FilterList
 import androidx.compose.material.icons.rounded.Cloud
 import androidx.compose.material.icons.rounded.Dataset
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material3.ButtonDefaults
@@ -344,11 +345,13 @@ fun LibraryActionRow(
                          com.theveloper.pixelplay.data.model.StorageFilter.ALL -> Icons.Rounded.Dataset
                          com.theveloper.pixelplay.data.model.StorageFilter.ONLINE -> Icons.Rounded.Cloud
                          com.theveloper.pixelplay.data.model.StorageFilter.OFFLINE -> Icons.Rounded.PhoneAndroid
+                         com.theveloper.pixelplay.data.model.StorageFilter.UNRESOLVED -> Icons.Rounded.ErrorOutline
                      }
                      val tooltipText = when(currentStorageFilter) {
                          com.theveloper.pixelplay.data.model.StorageFilter.ALL -> stringResource(R.string.library_storage_filter_all_songs)
                          com.theveloper.pixelplay.data.model.StorageFilter.ONLINE -> stringResource(R.string.library_storage_filter_online)
                          com.theveloper.pixelplay.data.model.StorageFilter.OFFLINE -> stringResource(R.string.library_storage_filter_offline)
+                         com.theveloper.pixelplay.data.model.StorageFilter.UNRESOLVED -> stringResource(R.string.library_storage_filter_unresolved)
                      }
                      val tooltipState = rememberTooltipState()
 

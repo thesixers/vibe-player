@@ -26,6 +26,9 @@ import com.theveloper.pixelplay.data.database.SongEntity
 import com.theveloper.pixelplay.data.database.SongSummary
 import com.theveloper.pixelplay.data.database.SourceType
 import com.theveloper.pixelplay.data.database.VibesDao
+import com.theveloper.pixelplay.data.database.VibesLocalSyncCacheDao
+import com.theveloper.pixelplay.data.database.VibesLocalSyncCacheEntity
+import com.theveloper.pixelplay.data.database.VibesResolutionStatus
 import com.theveloper.pixelplay.data.database.VibesSongEntity
 import com.theveloper.pixelplay.data.database.serializeArtistRefs
 import com.theveloper.pixelplay.data.database.toSong
@@ -46,6 +49,10 @@ import java.util.concurrent.TimeUnit
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -53,6 +60,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
@@ -91,6 +100,7 @@ class VibesRepository @Inject constructor(
     @ApplicationContext private val context: Context,
     private val apiService: VibesApiService,
     private val vibesDao: VibesDao,
+    private val vibesLocalSyncCacheDao: VibesLocalSyncCacheDao,
     private val musicDao: MusicDao,
     private val favoritesDao: FavoritesDao,
     private val localPlaylistDao: LocalPlaylistDao,
@@ -102,6 +112,8 @@ class VibesRepository @Inject constructor(
     companion object {
         const val DEFAULT_BASE_URL = "https://vibesapi.hkai.site"
         private const val PAGE_LIMIT = 50
+        private const val RESOLVE_CONCURRENCY = 3
+        private const val RESOLVE_BATCH_SIZE = 20
         private const val VIBES_TRACK_ID_OFFSET = 1_000_000L
         private const val VIBES_ALBUM_ID_OFFSET = 100_000_000L
         private const val VIBES_ARTIST_ID_OFFSET = 200_000_000L
@@ -129,6 +141,72 @@ class VibesRepository @Inject constructor(
 
     val backedUpLocalSongIds: Flow<Set<Long>> =
         vibesDao.getBackedUpLocalSongIds().map { it.toSet() }
+
+    val unresolvedLocalSongCount: Flow<Int> =
+        vibesLocalSyncCacheDao.observeCountByStatus(VibesResolutionStatus.UNRESOLVED)
+
+    suspend fun removeCachedLocalResolutions(deletedSongIds: List<Long>) {
+        if (deletedSongIds.isEmpty()) return
+        vibesLocalSyncCacheDao.deleteBySongIds(deletedSongIds)
+    }
+
+    /**
+     * Applies cached Spotify/Vibes resolution metadata onto newly scanned MediaStore songs
+     * so FULL / REBUILD rescans keep clean metadata and UNRESOLVED states offline.
+     */
+    suspend fun applyCachedLocalResolutions(scannedSongs: List<SongEntity>): List<SongEntity> {
+        if (scannedSongs.isEmpty()) return scannedSongs
+        val allCache = vibesLocalSyncCacheDao.getAllOnce()
+        val cacheById = allCache.associateBy { it.localSongId }
+        val cacheByPath = allCache.filter { it.filePath.isNotBlank() }.associateBy { it.filePath }
+        val vibesByLocalId = vibesDao.getAllSongsOnce()
+            .filter { it.localSongId != null }
+            .associateBy { it.localSongId!! }
+
+        return scannedSongs.map { song ->
+            if (song.sourceType != SourceType.LOCAL) {
+                return@map song.copy(vibesResolutionStatus = VibesResolutionStatus.RESOLVED)
+            }
+
+            val cached = cacheById[song.id] ?: cacheByPath[song.filePath]
+            if (cached != null && cached.dateModified == song.dateAdded) {
+                if (cached.status == VibesResolutionStatus.RESOLVED && !cached.title.isNullOrBlank()) {
+                    return@map song.copy(
+                        title = cached.title,
+                        artistName = cached.artist?.takeIf { it.isNotBlank() } ?: song.artistName,
+                        albumName = cached.album?.takeIf { it.isNotBlank() } ?: song.albumName,
+                        albumArtist = cached.albumArtist?.takeIf { it.isNotBlank() } ?: song.albumArtist,
+                        trackNumber = cached.trackNumber.takeIf { it > 0 } ?: song.trackNumber,
+                        discNumber = cached.discNumber?.takeIf { it > 0 } ?: song.discNumber,
+                        year = cached.year.takeIf { it > 0 } ?: song.year,
+                        genre = cached.genre?.takeIf { it.isNotBlank() } ?: song.genre,
+                        albumArtUriString = resolveCachedLocalArtwork(song, cached.artworkUrl),
+                        vibesResolutionStatus = VibesResolutionStatus.RESOLVED
+                    )
+                }
+                return@map song.copy(vibesResolutionStatus = cached.status)
+            }
+
+            val backedUp = vibesByLocalId[song.id]
+            if (backedUp != null) {
+                val primaryArtist = backedUp.artist.split(',').firstOrNull()?.trim().orEmpty()
+                return@map song.copy(
+                    title = backedUp.title.ifBlank { song.title },
+                    artistName = backedUp.artist.ifBlank { song.artistName },
+                    albumName = backedUp.album.ifBlank { song.albumName },
+                    albumArtist = primaryArtist.ifBlank { song.albumArtist },
+                    trackNumber = backedUp.trackNumber.takeIf { it > 0 } ?: song.trackNumber,
+                    discNumber = backedUp.discNumber?.takeIf { it > 0 } ?: song.discNumber,
+                    year = backedUp.year.takeIf { it > 0 } ?: song.year,
+                    genre = backedUp.genre?.takeIf { it.isNotBlank() } ?: song.genre,
+                    albumArtUriString = resolveCachedLocalArtwork(song, backedUp.artworkUrl),
+                    vibesResolutionStatus = VibesResolutionStatus.RESOLVED
+                )
+            }
+
+            song.copy(vibesResolutionStatus = VibesResolutionStatus.PENDING)
+        }
+    }
 
     suspend fun getNormalizedBaseUrl(): String {
         val raw = userPreferencesRepository.vibesServerUrlFlow.first().trim()
@@ -193,7 +271,19 @@ class VibesRepository @Inject constructor(
                 FallbackAlbumLookup(emptyMap(), emptyMap())
             }
 
+            // Resolve pending / newly added / modified local songs via Vibes + Spotify
+            // before reconciling cloud tracks so albums & deduplication line up cleanly.
+            resolvePendingLocalSongs(
+                baseUrl = baseUrl,
+                cloudTracks = allTracks,
+                cloudFallbackAlbums = fallbackAlbums,
+                updateSyncProgress = true
+            )
+
             val existingLocalMatches = vibesDao.getAllSongsOnce().associateBy { it.spotifyId }
+            val resolvedCacheBySpotifyId = vibesLocalSyncCacheDao.getAllOnce()
+                .filter { it.status == VibesResolutionStatus.RESOLVED && !it.spotifyId.isNullOrBlank() }
+                .groupBy { it.spotifyId!! }
             val allExistingSongs = musicDao.getAllSongsList()
             val allExistingCrossRefs = musicDao.getAllSongArtistCrossRefsList()
             val localSongs = allExistingSongs.filter { it.sourceType == SourceType.LOCAL }
@@ -257,6 +347,7 @@ class VibesRepository @Inject constructor(
                 val existing = existingLocalMatches[track.spotifyId]
 
                 val matchedLocalId = existing?.localSongId?.takeIf { it in localById }
+                    ?: resolvedCacheBySpotifyId[track.spotifyId]?.firstOrNull { it.localSongId in localById }?.localSongId
                     ?: findMatchingLocalSongId(
                         trackTitle = track.name,
                         primaryArtistName = primaryArtistName,
@@ -375,7 +466,8 @@ class VibesRepository @Inject constructor(
                     dateAdded = existing?.dateAdded ?: now,
                     mimeType = "audio/mpeg",
                     artistsJson = serializeArtistRefs(artistRefs),
-                    sourceType = SourceType.VIBES
+                    sourceType = SourceType.VIBES,
+                    vibesResolutionStatus = VibesResolutionStatus.RESOLVED
                 )
             }
 
@@ -586,12 +678,14 @@ class VibesRepository @Inject constructor(
                     )).copy(localSongId = localSongId)
                     vibesDao.upsertSong(updatedEntity)
 
-                    replaceCloudSongWithDownloadedLocal(
+                        val mediaDateAddedMs = mediaInfo?.dateModifiedMs ?: System.currentTimeMillis()
+                        replaceCloudSongWithDownloadedLocal(
                         cloudSpotifyId = spotifyId,
                         localSongId = localSongId,
                         contentUri = targetUri,
                         filePath = mediaInfo?.filePath.orEmpty(),
                         mediaStoreAlbumId = mediaInfo?.albumId,
+                        mediaDateModifiedMs = mediaDateAddedMs,
                         title = cleanTitle,
                         artistName = cleanArtist,
                         albumName = cleanAlbum,
@@ -635,8 +729,49 @@ class VibesRepository @Inject constructor(
         var tempFile: File? = null
         try {
             val baseUrl = getNormalizedBaseUrl()
-            val trackMetadata = resolveSpotifyMetadata(baseUrl, song)
+            val cachedResolution = localId?.let { vibesLocalSyncCacheDao.getBySongId(it) }
+            val cachedTrackFromResolution = cachedResolution
+                ?.takeIf { it.status == VibesResolutionStatus.RESOLVED && !it.cachedTrackJson.isNullOrBlank() }
+                ?.cachedTrackJson
+                ?.let { runCatching { gson.fromJson(it, VibesTrackDto::class.java) }.getOrNull() }
+                ?.takeIf { it.spotifyId.isNotBlank() }
+
+            val trackMetadata = cachedTrackFromResolution
+                ?: resolveSpotifyMetadata(baseUrl, song)
                 ?: throw IOException("No metadata match found for \"${song.title}\"")
+
+            if (localId != null && cachedTrackFromResolution == null) {
+                val localEntity = musicDao.getSongByIdOnce(localId)
+                if (localEntity != null) {
+                    val primaryArtName = trackMetadata.artists.orEmpty().firstOrNull()?.name?.trim().orEmpty()
+                    val combinedArtists = trackMetadata.artists.orEmpty()
+                        .map { it.name.trim() }.filter { it.isNotEmpty() }.joinToString(", ")
+                    val resolvedAlbum = trackMetadata.album?.name?.takeIf { it.isNotBlank() } ?: "Vibes Singles"
+                    val resolvedArt = trackMetadata.album?.images?.firstOrNull()?.url?.takeIf { it.isNotBlank() }
+                        ?: trackMetadata.images?.firstOrNull()?.url
+                    vibesLocalSyncCacheDao.upsert(
+                        VibesLocalSyncCacheEntity(
+                            localSongId = localId,
+                            filePath = localEntity.filePath,
+                            dateModified = localEntity.dateAdded,
+                            status = VibesResolutionStatus.RESOLVED,
+                            spotifyId = trackMetadata.spotifyId,
+                            title = trackMetadata.name.ifBlank { localEntity.title },
+                            artist = combinedArtists.ifBlank { localEntity.artistName },
+                            album = resolvedAlbum,
+                            albumArtist = primaryArtName.ifBlank { localEntity.albumArtist },
+                            trackNumber = trackMetadata.trackNumber.takeIf { it > 0 } ?: localEntity.trackNumber,
+                            discNumber = trackMetadata.discNumber?.takeIf { it > 0 } ?: localEntity.discNumber,
+                            year = parseYear(trackMetadata.album?.releaseDate ?: trackMetadata.releaseDate)
+                                .takeIf { it > 0 } ?: localEntity.year,
+                            genre = trackMetadata.artists?.firstOrNull()?.genres?.firstOrNull() ?: localEntity.genre,
+                            artworkUrl = resolvedArt,
+                            cachedTrackJson = gson.toJson(trackMetadata)
+                        )
+                    )
+                    musicDao.updateVibesResolutionStatus(listOf(localId), VibesResolutionStatus.RESOLVED)
+                }
+            }
 
             val check = apiService.checkBackup("$baseUrl/api/tracks/checkbackup/${Uri.encode(trackMetadata.spotifyId)}")
             if (check.isUploaded) {
@@ -698,16 +833,32 @@ class VibesRepository @Inject constructor(
         }
 
         try {
-            val alreadyLinkedIds = vibesDao.getBackedUpLocalSongIdsOnce().toSet()
-            val localSummaries = musicDao.getAllLocalSongSummaries()
-                .filter { it.id !in alreadyLinkedIds }
+            val baseUrl = getNormalizedBaseUrl()
+            val allLocal = musicDao.getAllSongsList()
+                .filter { it.sourceType == SourceType.LOCAL }
+            if (allLocal.any { it.vibesResolutionStatus == VibesResolutionStatus.PENDING }) {
+                resolvePendingLocalSongs(
+                    baseUrl = baseUrl,
+                    cloudTracks = emptyList(),
+                    cloudFallbackAlbums = FallbackAlbumLookup(emptyMap(), emptyMap()),
+                    updateSyncProgress = false
+                )
+            }
 
-            val total = localSummaries.size
+            val alreadyLinkedIds = vibesDao.getBackedUpLocalSongIdsOnce().toSet()
+            val resolvedSongsToBackup = musicDao.getAllSongsList()
+                .filter {
+                    it.sourceType == SourceType.LOCAL &&
+                        it.vibesResolutionStatus == VibesResolutionStatus.RESOLVED &&
+                        it.id !in alreadyLinkedIds
+                }
+
+            val total = resolvedSongsToBackup.size
             if (total == 0) {
                 _syncState.update {
                     it.copy(
                         isBackingUp = false,
-                        statusMessage = "All local songs are already backed up",
+                        statusMessage = "All resolved local songs are already backed up",
                         processedCount = 0,
                         totalCount = 0
                     )
@@ -719,18 +870,13 @@ class VibesRepository @Inject constructor(
             var skipped = 0
             var failed = 0
 
-            localSummaries.forEachIndexed { index, summary ->
+            resolvedSongsToBackup.forEachIndexed { index, entity ->
                 _syncState.update {
                     it.copy(
-                        statusMessage = "Backing up ${summary.title} (${index + 1}/$total)",
+                        statusMessage = "Backing up ${entity.title} (${index + 1}/$total)",
                         processedCount = index + 1,
                         totalCount = total
                     )
-                }
-
-                val entity = musicDao.getSongByIdOnce(summary.id)
-                if (entity == null || entity.sourceType != SourceType.LOCAL) {
-                    return@forEachIndexed
                 }
 
                 val result = backupTrack(entity.toSong())
@@ -814,6 +960,7 @@ class VibesRepository @Inject constructor(
         contentUri: Uri,
         filePath: String,
         mediaStoreAlbumId: Long?,
+        mediaDateModifiedMs: Long,
         title: String,
         artistName: String,
         albumName: String,
@@ -829,7 +976,7 @@ class VibesRepository @Inject constructor(
     ) {
         val syntheticId = syntheticTrackId(cloudSpotifyId)
         val wasFavorite = migrateCloudUserStateToLocal(syntheticId, localSongId)
-        val now = System.currentTimeMillis()
+        val now = mediaDateModifiedMs
 
         val parentDir = filePath.takeIf { it.isNotBlank() }?.let { File(it).parent }
             ?: "${Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC).absolutePath}/$DOWNLOAD_SUBFOLDER"
@@ -940,7 +1087,8 @@ class VibesRepository @Inject constructor(
             isFavorite = wasFavorite,
             mimeType = mimeType,
             artistsJson = serializeArtistRefs(resolvedRefs),
-            sourceType = SourceType.LOCAL
+            sourceType = SourceType.LOCAL,
+            vibesResolutionStatus = VibesResolutionStatus.RESOLVED
         )
 
         musicDao.incrementalSyncMusicData(
@@ -949,6 +1097,25 @@ class VibesRepository @Inject constructor(
             artists = finalArtistEntities,
             crossRefs = resolvedCrossRefs.distinctBy { it.songId to it.artistId },
             deletedSongIds = listOf(syntheticId)
+        )
+
+        vibesLocalSyncCacheDao.upsert(
+            VibesLocalSyncCacheEntity(
+                localSongId = localSongId,
+                filePath = filePath,
+                dateModified = mediaDateModifiedMs,
+                status = VibesResolutionStatus.RESOLVED,
+                spotifyId = cloudSpotifyId,
+                title = title,
+                artist = artistName,
+                album = albumName,
+                albumArtist = albumArtist,
+                trackNumber = trackNumber,
+                discNumber = discNumber,
+                year = year,
+                genre = genre,
+                artworkUrl = fallbackArtworkUri
+            )
         )
     }
 
@@ -1088,7 +1255,8 @@ class VibesRepository @Inject constructor(
         val projection = arrayOf(
             MediaStore.Audio.Media._ID,
             MediaStore.Audio.Media.DATA,
-            MediaStore.Audio.Media.ALBUM_ID
+            MediaStore.Audio.Media.ALBUM_ID,
+            MediaStore.Audio.Media.DATE_MODIFIED
         )
         return runCatching {
             context.contentResolver.query(uri, projection, null, null, null)?.use { cursor ->
@@ -1096,7 +1264,9 @@ class VibesRepository @Inject constructor(
                 val id = cursor.getLong(cursor.getColumnIndexOrThrow(MediaStore.Audio.Media._ID))
                 val data = cursor.getString(cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DATA))
                 val albumId = cursor.getLong(cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ALBUM_ID))
-                PublishedMediaInfo(id = id, filePath = data, albumId = albumId)
+                val dateModSec = cursor.getLong(cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DATE_MODIFIED))
+                val dateModifiedMs = if (dateModSec > 0L) TimeUnit.SECONDS.toMillis(dateModSec) else System.currentTimeMillis()
+                PublishedMediaInfo(id = id, filePath = data, albumId = albumId, dateModifiedMs = dateModifiedMs)
             }
         }.getOrNull()
     }
@@ -1198,15 +1368,420 @@ class VibesRepository @Inject constructor(
         return null
     }
 
-    private suspend fun resolveSpotifyMetadata(baseUrl: String, song: Song): VibesTrackDto? {
-        val queries = buildList {
-            val combined = listOf(song.title, song.displayArtist)
-                .filter { it.isNotBlank() && !it.equals("Unknown Artist", ignoreCase = true) }
-                .joinToString(" ")
-                .trim()
-            if (combined.isNotBlank()) add(combined)
-            if (song.title.isNotBlank() && song.title.trim() != combined) add(song.title.trim())
+    private suspend fun resolvePendingLocalSongs(
+        baseUrl: String,
+        cloudTracks: List<VibesTrackDto>,
+        cloudFallbackAlbums: FallbackAlbumLookup,
+        updateSyncProgress: Boolean
+    ) {
+        val allExistingSongs = musicDao.getAllSongsList()
+        val localSongs = allExistingSongs.filter { it.sourceType == SourceType.LOCAL }
+        if (localSongs.isEmpty()) return
+
+        val allCache = vibesLocalSyncCacheDao.getAllOnce()
+        val cacheById = allCache.associateBy { it.localSongId }
+        val vibesByLocalId = vibesDao.getAllSongsOnce()
+            .filter { it.localSongId != null }
+            .associateBy { it.localSongId!! }
+
+        val cloudBySpotifyId = cloudTracks
+            .filter { it.spotifyId.isNotBlank() }
+            .associateBy { it.spotifyId }
+
+        val cacheSyncUpdates = mutableListOf<VibesLocalSyncCacheEntity>()
+        val statusSyncResolvedIds = mutableListOf<Long>()
+        val statusSyncUnresolvedIds = mutableListOf<Long>()
+        val pendingSongs = mutableListOf<SongEntity>()
+
+        for (song in localSongs) {
+            val cached = cacheById[song.id]
+            val linkedVibes = vibesByLocalId[song.id]
+            when {
+                linkedVibes != null -> {
+                    if (cached == null || cached.status != VibesResolutionStatus.RESOLVED || cached.dateModified != song.dateAdded) {
+                        val primaryArt = linkedVibes.artist.split(',').firstOrNull()?.trim().orEmpty()
+                        cacheSyncUpdates += VibesLocalSyncCacheEntity(
+                            localSongId = song.id,
+                            filePath = song.filePath,
+                            dateModified = song.dateAdded,
+                            status = VibesResolutionStatus.RESOLVED,
+                            spotifyId = linkedVibes.spotifyId,
+                            title = linkedVibes.title.ifBlank { song.title },
+                            artist = linkedVibes.artist.ifBlank { song.artistName },
+                            album = linkedVibes.album.ifBlank { song.albumName },
+                            albumArtist = primaryArt.ifBlank { song.albumArtist },
+                            trackNumber = linkedVibes.trackNumber.takeIf { it > 0 } ?: song.trackNumber,
+                            discNumber = linkedVibes.discNumber?.takeIf { it > 0 } ?: song.discNumber,
+                            year = linkedVibes.year.takeIf { it > 0 } ?: song.year,
+                            genre = linkedVibes.genre ?: song.genre,
+                            artworkUrl = linkedVibes.artworkUrl,
+                            cachedTrackJson = cached?.cachedTrackJson
+                        )
+                    }
+                    if (song.vibesResolutionStatus != VibesResolutionStatus.RESOLVED) {
+                        statusSyncResolvedIds += song.id
+                    }
+                }
+                cached != null && cached.dateModified == song.dateAdded && cached.status != VibesResolutionStatus.PENDING -> {
+                    if (cached.status == VibesResolutionStatus.RESOLVED && song.vibesResolutionStatus != VibesResolutionStatus.RESOLVED) {
+                        statusSyncResolvedIds += song.id
+                    } else if (cached.status == VibesResolutionStatus.UNRESOLVED && song.vibesResolutionStatus != VibesResolutionStatus.UNRESOLVED) {
+                        statusSyncUnresolvedIds += song.id
+                    }
+                }
+                else -> {
+                    pendingSongs += song
+                }
+            }
         }
+
+        if (cacheSyncUpdates.isNotEmpty()) {
+            vibesLocalSyncCacheDao.upsertAll(cacheSyncUpdates)
+        }
+        if (statusSyncResolvedIds.isNotEmpty()) {
+            musicDao.updateVibesResolutionStatus(statusSyncResolvedIds, VibesResolutionStatus.RESOLVED)
+        }
+        if (statusSyncUnresolvedIds.isNotEmpty()) {
+            musicDao.updateVibesResolutionStatus(statusSyncUnresolvedIds, VibesResolutionStatus.UNRESOLVED)
+        }
+
+        if (pendingSongs.isEmpty()) return
+
+        val existingArtistsRaw = musicDao.getAllArtistsListRaw()
+        val existingArtistByName = HashMap<String, ArtistEntity>().apply {
+            existingArtistsRaw.forEach { put(it.name.trim().lowercase(), it) }
+        }
+        var nextArtistId = (existingArtistsRaw.maxOfOrNull { it.id.coerceAtLeast(0L) } ?: 0L) + 1L
+
+        val existingAlbumsAll = musicDao.getAllAlbumsList(emptyList(), false, 0)
+        val resolvedAlbumIdsInDb = allExistingSongs
+            .asSequence()
+            .filter { it.sourceType == SourceType.LOCAL && it.vibesResolutionStatus == VibesResolutionStatus.RESOLVED }
+            .mapTo(HashSet()) { it.albumId }
+        val resolvedAlbumKeyToEntity = LinkedHashMap<String, AlbumEntity>().apply {
+            existingAlbumsAll
+                .filter { it.id > 0L && it.id in resolvedAlbumIdsInDb }
+                .forEach { album ->
+                    putIfAbsent(albumLookupKey(album.title, album.artistName), album)
+                    album.albumArtist?.takeIf { it.isNotBlank() }?.let { albArt ->
+                        putIfAbsent(albumLookupKey(album.title, albArt), album)
+                    }
+                }
+        }
+        var nextAlbumId = (existingAlbumsAll.maxOfOrNull { it.id.coerceAtLeast(0L) } ?: 0L) + 1L
+
+        val allExistingCrossRefs = musicDao.getAllSongArtistCrossRefsList()
+        val albumSongIdsMap = HashMap<Long, MutableSet<Long>>().apply {
+            allExistingSongs.forEach { s ->
+                getOrPut(s.albumId) { mutableSetOf() }.add(s.id)
+            }
+        }
+        val artistSongIdsMap = HashMap<Long, MutableSet<Long>>().apply {
+            allExistingCrossRefs.forEach { cr ->
+                getOrPut(cr.artistId) { mutableSetOf() }.add(cr.songId)
+            }
+        }
+        val existingCloudSongIds = existingSongsByIdSet(allExistingSongs)
+
+        val semaphore = Semaphore(RESOLVE_CONCURRENCY)
+        val total = pendingSongs.size
+        var completed = 0
+
+        pendingSongs.chunked(RESOLVE_BATCH_SIZE).forEach { batch ->
+            val outcomes = coroutineScope {
+                batch.map { localSong ->
+                    async {
+                        semaphore.withPermit {
+                            val preMatchedCloud = cloudTracks.firstOrNull { cloudTrack ->
+                                VibesTrackMatcher.verifyMatch(
+                                    localTitle = localSong.title,
+                                    localArtist = localSong.artistName,
+                                    localDurationMs = localSong.duration,
+                                    filePath = localSong.filePath,
+                                    serverTrack = cloudTrack
+                                )
+                            }
+                            if (preMatchedCloud != null) {
+                                LocalResolveResult.Matched(localSong, preMatchedCloud)
+                            } else {
+                                when (val lookup = queryAndVerifySpotifyMetadata(baseUrl, localSong)) {
+                                    is MetadataLookupResult.Matched -> LocalResolveResult.Matched(localSong, lookup.track)
+                                    MetadataLookupResult.NoMatch -> LocalResolveResult.Unresolved(localSong)
+                                    MetadataLookupResult.TransientError -> LocalResolveResult.Transient(localSong)
+                                }
+                            }
+                        }
+                    }
+                }.awaitAll()
+            }
+
+            val updatedSongs = mutableListOf<SongEntity>()
+            val updatedAlbums = linkedMapOf<Long, AlbumEntity>()
+            val updatedArtists = linkedMapOf<Long, ArtistEntity>()
+            val newCrossRefs = mutableListOf<SongArtistCrossRef>()
+            val cacheUpserts = mutableListOf<VibesLocalSyncCacheEntity>()
+            val unresolvedSongIds = mutableListOf<Long>()
+            val cloudDuplicatesToDelete = mutableListOf<Long>()
+            val vibesLinksToUpsert = mutableListOf<VibesSongEntity>()
+
+            for (outcome in outcomes) {
+                when (outcome) {
+                    is LocalResolveResult.Unresolved -> {
+                        val s = outcome.song
+                        unresolvedSongIds += s.id
+                        cacheUpserts += VibesLocalSyncCacheEntity(
+                            localSongId = s.id,
+                            filePath = s.filePath,
+                            dateModified = s.dateAdded,
+                            status = VibesResolutionStatus.UNRESOLVED
+                        )
+                    }
+                    is LocalResolveResult.Transient -> Unit // Leave PENDING to retry next online sync
+                    is LocalResolveResult.Matched -> {
+                        val s = outcome.song
+                        val track = outcome.track
+                        val artistsList = track.artists.orEmpty()
+                        val primaryArtistName = artistsList.firstOrNull()?.name?.trim()?.ifBlank { null }
+                            ?: "Unknown Artist"
+                        val combinedArtistName = artistsList
+                            .map { it.name.trim() }
+                            .filter { it.isNotEmpty() }
+                            .joinToString(", ")
+                            .ifBlank { primaryArtistName }
+
+                        val albumMeta = resolveTrackAlbumMeta(track, cloudFallbackAlbums)
+                        val albumTitle = albumMeta?.albumName?.ifBlank { null }
+                            ?: track.album?.name?.takeIf { it.isNotBlank() }
+                            ?: "Vibes Singles"
+                        val resolvedYear = parseYear(albumMeta?.releaseDate ?: track.album?.releaseDate ?: track.releaseDate)
+                            .takeIf { it > 0 } ?: s.year
+                        val artworkUrl = albumMeta?.artworkUrl?.takeIf { it.isNotBlank() }
+                            ?: track.album?.images?.firstOrNull()?.url?.takeIf { it.isNotBlank() }
+                            ?: track.images?.firstOrNull()?.url?.takeIf { it.isNotBlank() }
+                            ?: artistsList.firstOrNull()?.images?.firstOrNull()?.url
+                        val genre = artistsList.firstOrNull()?.genres?.firstOrNull()?.takeIf { it.isNotBlank() }
+                            ?: s.genre
+                        val resolvedTrackNum = track.trackNumber.takeIf { it > 0 } ?: s.trackNumber
+                        val resolvedDiscNum = track.discNumber?.takeIf { it > 0 } ?: s.discNumber
+                        val resolvedTitle = track.name.ifBlank { s.title }
+                        val resolvedArtUri = resolveCachedLocalArtwork(s, artworkUrl)
+
+                        val artistRefs = mutableListOf<ArtistRef>()
+                        if (artistsList.isEmpty()) {
+                            val existingArt = existingArtistByName[primaryArtistName.lowercase()]
+                            val artId = existingArt?.id ?: nextArtistId++
+                            val finalArtName = existingArt?.name ?: primaryArtistName
+                            val songsSet = artistSongIdsMap.getOrPut(artId) { mutableSetOf() }
+                            songsSet.add(s.id)
+                            val artEntity = ArtistEntity(
+                                id = artId,
+                                name = finalArtName,
+                                trackCount = songsSet.size,
+                                imageUrl = existingArt?.imageUrl,
+                                customImageUri = existingArt?.customImageUri
+                            )
+                            existingArtistByName[finalArtName.lowercase()] = artEntity
+                            updatedArtists[artId] = artEntity
+                            artistRefs += ArtistRef(id = artId, name = finalArtName, isPrimary = true)
+                            newCrossRefs += SongArtistCrossRef(songId = s.id, artistId = artId, isPrimary = true)
+                        } else {
+                            artistsList.forEachIndexed { index, artistDto ->
+                                val cleanName = artistDto.name.trim().ifBlank { "Unknown Artist" }
+                                val existingArt = existingArtistByName[cleanName.lowercase()]
+                                val artId = existingArt?.id ?: nextArtistId++
+                                val finalArtName = existingArt?.name ?: cleanName
+                                val isPrimary = index == 0
+                                val songsSet = artistSongIdsMap.getOrPut(artId) { mutableSetOf() }
+                                songsSet.add(s.id)
+                                val artEntity = ArtistEntity(
+                                    id = artId,
+                                    name = finalArtName,
+                                    trackCount = songsSet.size,
+                                    imageUrl = existingArt?.imageUrl?.takeIf { it.isNotBlank() } ?: artistDto.bestImageUrl(),
+                                    customImageUri = existingArt?.customImageUri
+                                )
+                                existingArtistByName[finalArtName.lowercase()] = artEntity
+                                updatedArtists[artId] = artEntity
+                                artistRefs += ArtistRef(id = artId, name = finalArtName, isPrimary = isPrimary)
+                                newCrossRefs += SongArtistCrossRef(songId = s.id, artistId = artId, isPrimary = isPrimary)
+                            }
+                        }
+
+                        val primaryArtistId = artistRefs.first().id
+                        val albumKey = albumLookupKey(albumTitle, primaryArtistName)
+                        val existingAlbum = resolvedAlbumKeyToEntity[albumKey]
+                        val finalAlbumId = existingAlbum?.id ?: nextAlbumId++
+
+                        if (s.albumId != finalAlbumId) {
+                            albumSongIdsMap[s.albumId]?.remove(s.id)
+                        }
+                        val albumSongsSet = albumSongIdsMap.getOrPut(finalAlbumId) { mutableSetOf() }
+                        albumSongsSet.add(s.id)
+
+                        val syntheticCloudId = syntheticTrackId(track.spotifyId)
+                        if (syntheticCloudId in existingCloudSongIds) {
+                            migrateCloudUserStateToLocal(syntheticCloudId, s.id)
+                            cloudDuplicatesToDelete += syntheticCloudId
+                            albumSongsSet.remove(syntheticCloudId)
+                            artistRefs.forEach { artistSongIdsMap[it.id]?.remove(syntheticCloudId) }
+                        }
+
+                        val albumEntity = AlbumEntity(
+                            id = finalAlbumId,
+                            title = existingAlbum?.title ?: albumTitle,
+                            artistName = existingAlbum?.artistName ?: primaryArtistName,
+                            artistId = existingAlbum?.artistId ?: primaryArtistId,
+                            albumArtUriString = resolvedArtUri?.takeIf { it.isNotBlank() }
+                                ?: existingAlbum?.albumArtUriString,
+                            songCount = albumSongsSet.size,
+                            dateAdded = existingAlbum?.dateAdded ?: s.dateAdded,
+                            year = existingAlbum?.year?.takeIf { it > 0 } ?: resolvedYear,
+                            albumArtist = existingAlbum?.albumArtist ?: primaryArtistName
+                        )
+                        resolvedAlbumKeyToEntity[albumKey] = albumEntity
+                        updatedAlbums[finalAlbumId] = albumEntity
+
+                        updatedSongs += s.copy(
+                            title = resolvedTitle,
+                            artistName = combinedArtistName,
+                            artistId = primaryArtistId,
+                            albumArtist = primaryArtistName,
+                            albumName = albumEntity.title,
+                            albumId = finalAlbumId,
+                            albumArtUriString = resolvedArtUri,
+                            genre = genre,
+                            trackNumber = resolvedTrackNum,
+                            discNumber = resolvedDiscNum,
+                            year = resolvedYear,
+                            artistsJson = serializeArtistRefs(artistRefs),
+                            vibesResolutionStatus = VibesResolutionStatus.RESOLVED
+                        )
+
+                        cacheUpserts += VibesLocalSyncCacheEntity(
+                            localSongId = s.id,
+                            filePath = s.filePath,
+                            dateModified = s.dateAdded,
+                            status = VibesResolutionStatus.RESOLVED,
+                            spotifyId = track.spotifyId,
+                            title = resolvedTitle,
+                            artist = combinedArtistName,
+                            album = albumEntity.title,
+                            albumArtist = primaryArtistName,
+                            trackNumber = resolvedTrackNum,
+                            discNumber = resolvedDiscNum,
+                            year = resolvedYear,
+                            genre = genre,
+                            artworkUrl = artworkUrl,
+                            cachedTrackJson = gson.toJson(track)
+                        )
+
+                        if (track.spotifyId in cloudBySpotifyId) {
+                            vibesLinksToUpsert += track.toVibesSongEntity(localSongId = s.id)
+                        }
+                    }
+                }
+            }
+
+            if (updatedSongs.isNotEmpty() || cloudDuplicatesToDelete.isNotEmpty()) {
+                musicDao.incrementalSyncMusicData(
+                    songs = updatedSongs,
+                    albums = updatedAlbums.values.toList(),
+                    artists = updatedArtists.values.toList(),
+                    crossRefs = newCrossRefs.distinctBy { it.songId to it.artistId },
+                    deletedSongIds = cloudDuplicatesToDelete.distinct()
+                )
+            }
+            if (unresolvedSongIds.isNotEmpty()) {
+                musicDao.updateVibesResolutionStatus(unresolvedSongIds, VibesResolutionStatus.UNRESOLVED)
+            }
+            if (cacheUpserts.isNotEmpty()) {
+                vibesLocalSyncCacheDao.upsertAll(cacheUpserts)
+            }
+            if (vibesLinksToUpsert.isNotEmpty()) {
+                vibesDao.upsertSongs(vibesLinksToUpsert)
+            }
+
+            completed += batch.size
+            if (updateSyncProgress) {
+                _syncState.update {
+                    it.copy(
+                        statusMessage = "Resolved $completed of $total local songs",
+                        processedCount = completed,
+                        totalCount = total
+                    )
+                }
+            }
+        }
+    }
+
+    private suspend fun queryAndVerifySpotifyMetadata(
+        baseUrl: String,
+        song: SongEntity
+    ): MetadataLookupResult {
+        val queries = VibesTrackMatcher.buildSearchQueries(
+            rawTitle = song.title,
+            rawArtist = song.artistName,
+            filePath = song.filePath
+        )
+        if (queries.isEmpty()) return MetadataLookupResult.NoMatch
+
+        var sawTransientError = false
+        for (q in queries) {
+            try {
+                val resp = apiService.searchMetadata(
+                    url = "$baseUrl/api/tracks/metadata",
+                    title = q
+                )
+                if (!resp.isSuccessful) {
+                    val code = resp.code()
+                    if (code == 429) {
+                        sawTransientError = true
+                        delay(1_200L)
+                        break
+                    }
+                    if (code >= 500) {
+                        sawTransientError = true
+                    }
+                    continue
+                }
+                val body = resp.body() ?: continue
+                if (VibesTrackMatcher.verifyMatch(
+                        localTitle = song.title,
+                        localArtist = song.artistName,
+                        localDurationMs = song.duration,
+                        filePath = song.filePath,
+                        serverTrack = body
+                    )
+                ) {
+                    return MetadataLookupResult.Matched(body)
+                }
+            } catch (_: Exception) {
+                sawTransientError = true
+                break
+            }
+        }
+
+        return if (sawTransientError) {
+            MetadataLookupResult.TransientError
+        } else {
+            MetadataLookupResult.NoMatch
+        }
+    }
+
+    private fun resolveCachedLocalArtwork(song: SongEntity, remoteArtworkUrl: String?): String? {
+        val isDownloadedByVibes = song.filePath.contains("/$DOWNLOAD_SUBFOLDER/", ignoreCase = true)
+        if (isDownloadedByVibes && !song.albumArtUriString.isNullOrBlank()) {
+            return song.albumArtUriString
+        }
+        return remoteArtworkUrl?.takeIf { it.isNotBlank() } ?: song.albumArtUriString
+    }
+
+    private suspend fun resolveSpotifyMetadata(baseUrl: String, song: Song): VibesTrackDto? {
+        val queries = VibesTrackMatcher.buildSearchQueries(
+            rawTitle = song.title,
+            rawArtist = song.displayArtist,
+            filePath = song.path
+        )
 
         for (q in queries) {
             val resp = apiService.searchMetadata(
@@ -1215,7 +1790,15 @@ class VibesRepository @Inject constructor(
             )
             if (resp.isSuccessful) {
                 val body = resp.body()
-                if (body != null && body.spotifyId.isNotBlank()) {
+                if (body != null &&
+                    VibesTrackMatcher.verifyMatch(
+                        localTitle = song.title,
+                        localArtist = song.displayArtist,
+                        localDurationMs = song.duration,
+                        filePath = song.path,
+                        serverTrack = body
+                    )
+                ) {
                     return body
                 }
             }
@@ -1379,7 +1962,24 @@ class VibesRepository @Inject constructor(
 
     private data class DownloadedArtwork(val bytes: ByteArray, val mimeType: String)
 
-    private data class PublishedMediaInfo(val id: Long, val filePath: String?, val albumId: Long?)
+    private data class PublishedMediaInfo(
+        val id: Long,
+        val filePath: String?,
+        val albumId: Long?,
+        val dateModifiedMs: Long
+    )
+
+    private sealed interface MetadataLookupResult {
+        data class Matched(val track: VibesTrackDto) : MetadataLookupResult
+        data object NoMatch : MetadataLookupResult
+        data object TransientError : MetadataLookupResult
+    }
+
+    private sealed interface LocalResolveResult {
+        data class Matched(val song: SongEntity, val track: VibesTrackDto) : LocalResolveResult
+        data class Unresolved(val song: SongEntity) : LocalResolveResult
+        data class Transient(val song: SongEntity) : LocalResolveResult
+    }
 
     private data class FallbackAlbumLookup(
         val bySpotifyId: Map<String, TrackAlbumMeta>,

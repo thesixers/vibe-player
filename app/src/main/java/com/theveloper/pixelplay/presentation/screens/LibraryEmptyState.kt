@@ -55,6 +55,11 @@ private fun libraryEmptySpec(
                 titleRes = R.string.library_empty_songs_online_title,
                 subtitleRes = R.string.library_empty_songs_online_subtitle
             )
+            StorageFilter.UNRESOLVED -> LibraryEmptySpec(
+                iconRes = R.drawable.rounded_music_off_24,
+                titleRes = R.string.library_empty_songs_unresolved_title,
+                subtitleRes = R.string.library_empty_songs_unresolved_subtitle
+            )
         }
 
         LibraryTabId.ALBUMS -> when (storageFilter) {
@@ -72,6 +77,11 @@ private fun libraryEmptySpec(
                 iconRes = R.drawable.rounded_album_24,
                 titleRes = R.string.library_empty_albums_online_title,
                 subtitleRes = R.string.library_empty_albums_online_subtitle
+            )
+            StorageFilter.UNRESOLVED -> LibraryEmptySpec(
+                iconRes = R.drawable.rounded_album_24,
+                titleRes = R.string.library_empty_albums_unresolved_title,
+                subtitleRes = R.string.library_empty_albums_unresolved_subtitle
             )
         }
 
@@ -91,6 +101,11 @@ private fun libraryEmptySpec(
                 titleRes = R.string.library_empty_artists_online_title,
                 subtitleRes = R.string.library_empty_artists_online_subtitle
             )
+            StorageFilter.UNRESOLVED -> LibraryEmptySpec(
+                iconRes = R.drawable.rounded_artist_24,
+                titleRes = R.string.library_empty_artists_unresolved_title,
+                subtitleRes = R.string.library_empty_artists_unresolved_subtitle
+            )
         }
 
         LibraryTabId.LIKED -> when (storageFilter) {
@@ -108,6 +123,11 @@ private fun libraryEmptySpec(
                 iconRes = R.drawable.round_favorite_24,
                 titleRes = R.string.library_empty_liked_online_title,
                 subtitleRes = R.string.library_empty_liked_online_subtitle
+            )
+            StorageFilter.UNRESOLVED -> LibraryEmptySpec(
+                iconRes = R.drawable.round_favorite_24,
+                titleRes = R.string.library_empty_liked_unresolved_title,
+                subtitleRes = R.string.library_empty_liked_unresolved_subtitle
             )
         }
 

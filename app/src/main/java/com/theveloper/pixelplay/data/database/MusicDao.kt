@@ -65,7 +65,8 @@ private const val SONG_DETAIL_PROJECTION = """
     songs.bitrate AS bitrate,
     songs.sample_rate AS sample_rate,
     songs.artists_json AS artists_json,
-    songs.source_type AS source_type
+    songs.source_type AS source_type,
+    songs.vibes_resolution_status AS vibes_resolution_status
 """
 
 // Projection for list queries: excludes lyrics to prevent CursorWindow overflow (2MB limit)
@@ -74,7 +75,8 @@ private const val SONG_LIST_PROJECTION = """
     id, title, artist_name, artist_id, album_artist, album_name, album_id,
     content_uri_string, album_art_uri_string, duration, genre, file_path,
     parent_directory_path, is_favorite, NULL AS lyrics, track_number, disc_number,
-    year, date_added, mime_type, bitrate, sample_rate, artists_json, source_type
+    year, date_added, mime_type, bitrate, sample_rate, artists_json, source_type,
+    vibes_resolution_status
 """
 
 data class DeviceCapabilitySongRow(
@@ -258,6 +260,17 @@ interface MusicDao {
         deleteSongsAndRelatedData(vibesSongIds)
     }
 
+    @Query("UPDATE songs SET vibes_resolution_status = :status WHERE id IN (:songIds)")
+    suspend fun updateVibesResolutionStatusChunk(songIds: List<Long>, status: Int)
+
+    @Transaction
+    suspend fun updateVibesResolutionStatus(songIds: List<Long>, status: Int) {
+        if (songIds.isEmpty()) return
+        songIds.chunked(SONG_BATCH_SIZE).forEach { chunk ->
+            updateVibesResolutionStatusChunk(chunk, status)
+        }
+    }
+
     /**
      * Incrementally sync music data: upsert new/modified songs and remove deleted ones.
      * More efficient than clear-and-replace for large libraries with few changes.
@@ -391,6 +404,7 @@ interface MusicDao {
         SELECT songs.* FROM songs
         INNER JOIN songs_fts ON songs_fts.rowid = songs.id
         WHERE (:applyDirectoryFilter = 0 OR songs.id < 0 OR songs.parent_directory_path IN (:allowedParentDirs))
+        AND (songs.source_type != 0 OR songs.vibes_resolution_status = 1)
         AND songs_fts MATCH :matchQuery
         ORDER BY songs.title ASC
     """)
@@ -403,6 +417,7 @@ interface MusicDao {
     @Query("""
         SELECT * FROM songs
         WHERE (:applyDirectoryFilter = 0 OR id < 0 OR parent_directory_path IN (:allowedParentDirs))
+        AND (source_type != 0 OR vibes_resolution_status = 1)
         AND (title LIKE '%' || :query || '%' OR artist_name LIKE '%' || :query || '%')
         ORDER BY title ASC
     """)
@@ -498,6 +513,7 @@ interface MusicDao {
     @Query("""
         SELECT * FROM songs
         WHERE (:applyDirectoryFilter = 0 OR id < 0 OR parent_directory_path IN (:allowedParentDirs))
+        AND (source_type != 0 OR vibes_resolution_status = 1)
         ORDER BY RANDOM()
         LIMIT :limit
     """)
@@ -511,6 +527,7 @@ interface MusicDao {
         SELECT """ + SONG_LIST_PROJECTION + """
         FROM songs
         WHERE (:applyDirectoryFilter = 0 OR id < 0 OR parent_directory_path IN (:allowedParentDirs))
+        AND (source_type != 0 OR vibes_resolution_status = 1)
         ORDER BY title COLLATE NOCASE ASC, artist_name COLLATE NOCASE ASC, id ASC
         LIMIT 1
     """)
@@ -536,6 +553,7 @@ interface MusicDao {
             FROM songs
             WHERE album_art_uri_string IS NOT NULL
             AND album_art_uri_string != ''
+            AND (source_type != 0 OR vibes_resolution_status = 1)
             AND (:applyDirectoryFilter = 0 OR id < 0 OR parent_directory_path IN (:allowedParentDirs))
             GROUP BY album_art_uri_string
         )
@@ -550,6 +568,7 @@ interface MusicDao {
         SELECT """ + SONG_LIST_PROJECTION + """
         FROM songs
         WHERE (:applyDirectoryFilter = 0 OR id < 0 OR parent_directory_path IN (:allowedParentDirs))
+        AND (source_type != 0 OR vibes_resolution_status = 1)
         ORDER BY date_added DESC, id DESC
         LIMIT :limit
     """)
@@ -563,15 +582,10 @@ interface MusicDao {
         SELECT id, parent_directory_path, title, album_art_uri_string FROM songs
         WHERE (:applyDirectoryFilter = 0 OR id < 0 OR parent_directory_path IN (:allowedParentDirs))
         AND (
-            :filterMode = 0
-            OR (
-                :filterMode = 1
-                AND source_type = 0
-            )
-            OR (
-                :filterMode = 2
-                AND source_type != 0
-            )
+            (:filterMode = 0 AND (source_type != 0 OR vibes_resolution_status = 1))
+            OR (:filterMode = 1 AND source_type = 0 AND vibes_resolution_status = 1)
+            OR (:filterMode = 2 AND source_type != 0)
+            OR (:filterMode = 3 AND source_type = 0 AND vibes_resolution_status != 1)
         )
         ORDER BY parent_directory_path ASC, title ASC
     """)
@@ -585,15 +599,10 @@ interface MusicDao {
         SELECT id FROM songs
         WHERE (:applyDirectoryFilter = 0 OR id < 0 OR parent_directory_path IN (:allowedParentDirs))
         AND (
-            :filterMode = 0
-            OR (
-                :filterMode = 1
-                AND source_type = 0
-            )
-            OR (
-                :filterMode = 2
-                AND source_type != 0
-            )
+            (:filterMode = 0 AND (source_type != 0 OR vibes_resolution_status = 1))
+            OR (:filterMode = 1 AND source_type = 0 AND vibes_resolution_status = 1)
+            OR (:filterMode = 2 AND source_type != 0)
+            OR (:filterMode = 3 AND source_type = 0 AND vibes_resolution_status != 1)
         )
         ORDER BY
             CASE WHEN :sortOrder = 'song_default_order' THEN track_number END ASC,
@@ -622,15 +631,10 @@ interface MusicDao {
         INNER JOIN favorites ON songs.id = favorites.songId AND favorites.isFavorite = 1
         WHERE (:applyDirectoryFilter = 0 OR songs.id < 0 OR songs.parent_directory_path IN (:allowedParentDirs))
         AND (
-            :filterMode = 0
-            OR (
-                :filterMode = 1
-                AND songs.source_type = 0
-            )
-            OR (
-                :filterMode = 2
-                AND songs.source_type != 0
-            )
+            (:filterMode = 0 AND (songs.source_type != 0 OR songs.vibes_resolution_status = 1))
+            OR (:filterMode = 1 AND songs.source_type = 0 AND songs.vibes_resolution_status = 1)
+            OR (:filterMode = 2 AND songs.source_type != 0)
+            OR (:filterMode = 3 AND songs.source_type = 0 AND songs.vibes_resolution_status != 1)
         )
         ORDER BY
             CASE WHEN :sortOrder = 'liked_title_az' THEN songs.title END COLLATE NOCASE ASC,
@@ -660,15 +664,10 @@ interface MusicDao {
         SELECT * FROM songs
         WHERE (:applyDirectoryFilter = 0 OR id < 0 OR parent_directory_path IN (:allowedParentDirs))
         AND (
-            :filterMode = 0
-            OR (
-                :filterMode = 1
-                AND source_type = 0
-            )
-            OR (
-                :filterMode = 2
-                AND source_type != 0
-            )
+            (:filterMode = 0 AND (source_type != 0 OR vibes_resolution_status = 1))
+            OR (:filterMode = 1 AND source_type = 0 AND vibes_resolution_status = 1)
+            OR (:filterMode = 2 AND source_type != 0)
+            OR (:filterMode = 3 AND source_type = 0 AND vibes_resolution_status != 1)
         )
         ORDER BY
             CASE WHEN :sortOrder = 'song_default_order' THEN track_number END ASC,
@@ -699,15 +698,10 @@ interface MusicDao {
         FROM songs
         WHERE (:applyDirectoryFilter = 0 OR id < 0 OR parent_directory_path IN (:allowedParentDirs))
         AND (
-            :filterMode = 0
-            OR (
-                :filterMode = 1
-                AND source_type = 0
-            )
-            OR (
-                :filterMode = 2
-                AND source_type != 0
-            )
+            (:filterMode = 0 AND (source_type != 0 OR vibes_resolution_status = 1))
+            OR (:filterMode = 1 AND source_type = 0 AND vibes_resolution_status = 1)
+            OR (:filterMode = 2 AND source_type != 0)
+            OR (:filterMode = 3 AND source_type = 0 AND vibes_resolution_status != 1)
         )
         ORDER BY
             CASE WHEN :sortOrder = 'song_default_order' THEN track_number END ASC,
@@ -744,15 +738,10 @@ interface MusicDao {
         INNER JOIN favorites ON songs.id = favorites.songId AND favorites.isFavorite = 1
         WHERE (:applyDirectoryFilter = 0 OR songs.id < 0 OR songs.parent_directory_path IN (:allowedParentDirs))
         AND (
-            :filterMode = 0
-            OR (
-                :filterMode = 1
-                AND songs.source_type = 0
-            )
-            OR (
-                :filterMode = 2
-                AND songs.source_type != 0
-            )
+            (:filterMode = 0 AND (songs.source_type != 0 OR songs.vibes_resolution_status = 1))
+            OR (:filterMode = 1 AND songs.source_type = 0 AND songs.vibes_resolution_status = 1)
+            OR (:filterMode = 2 AND songs.source_type != 0)
+            OR (:filterMode = 3 AND songs.source_type = 0 AND songs.vibes_resolution_status != 1)
         )
         ORDER BY
             CASE WHEN :sortOrder = 'liked_title_az' THEN songs.title END COLLATE NOCASE ASC,
@@ -781,15 +770,10 @@ interface MusicDao {
         INNER JOIN favorites ON songs.id = favorites.songId AND favorites.isFavorite = 1
         WHERE (:applyDirectoryFilter = 0 OR songs.id < 0 OR songs.parent_directory_path IN (:allowedParentDirs))
         AND (
-            :filterMode = 0
-            OR (
-                :filterMode = 1
-                AND songs.source_type = 0
-            )
-            OR (
-                :filterMode = 2
-                AND songs.source_type != 0
-            )
+            (:filterMode = 0 AND (songs.source_type != 0 OR songs.vibes_resolution_status = 1))
+            OR (:filterMode = 1 AND songs.source_type = 0 AND songs.vibes_resolution_status = 1)
+            OR (:filterMode = 2 AND songs.source_type != 0)
+            OR (:filterMode = 3 AND songs.source_type = 0 AND songs.vibes_resolution_status != 1)
         )
         ORDER BY songs.title COLLATE NOCASE ASC
     """)
@@ -805,15 +789,10 @@ interface MusicDao {
         INNER JOIN favorites ON songs.id = favorites.songId AND favorites.isFavorite = 1
         WHERE (:applyDirectoryFilter = 0 OR songs.id < 0 OR songs.parent_directory_path IN (:allowedParentDirs))
         AND (
-            :filterMode = 0
-            OR (
-                :filterMode = 1
-                AND songs.source_type = 0
-            )
-            OR (
-                :filterMode = 2
-                AND songs.source_type != 0
-            )
+            (:filterMode = 0 AND (songs.source_type != 0 OR songs.vibes_resolution_status = 1))
+            OR (:filterMode = 1 AND songs.source_type = 0 AND songs.vibes_resolution_status = 1)
+            OR (:filterMode = 2 AND songs.source_type != 0)
+            OR (:filterMode = 3 AND songs.source_type = 0 AND songs.vibes_resolution_status != 1)
         )
         ORDER BY
             CASE WHEN :sortOrder = 'liked_title_az' THEN songs.title END COLLATE NOCASE ASC,
@@ -845,15 +824,10 @@ interface MusicDao {
         INNER JOIN favorites ON songs.id = favorites.songId AND favorites.isFavorite = 1
         WHERE (:applyDirectoryFilter = 0 OR songs.id < 0 OR songs.parent_directory_path IN (:allowedParentDirs))
         AND (
-            :filterMode = 0
-            OR (
-                :filterMode = 1
-                AND songs.source_type = 0
-            )
-            OR (
-                :filterMode = 2
-                AND songs.source_type != 0
-            )
+            (:filterMode = 0 AND (songs.source_type != 0 OR songs.vibes_resolution_status = 1))
+            OR (:filterMode = 1 AND songs.source_type = 0 AND songs.vibes_resolution_status = 1)
+            OR (:filterMode = 2 AND songs.source_type != 0)
+            OR (:filterMode = 3 AND songs.source_type = 0 AND songs.vibes_resolution_status != 1)
         )
     """)
     fun getFavoriteSongCount(
@@ -870,6 +844,7 @@ interface MusicDao {
         SELECT songs.* FROM songs
         INNER JOIN songs_fts ON songs_fts.rowid = songs.id
         WHERE (:applyDirectoryFilter = 0 OR songs.parent_directory_path IN (:allowedParentDirs))
+        AND (songs.source_type != 0 OR songs.vibes_resolution_status = 1)
         AND songs_fts MATCH :matchQuery
         ORDER BY songs.title ASC
     """)
@@ -896,6 +871,7 @@ interface MusicDao {
         SELECT songs.* FROM songs
         INNER JOIN songs_fts ON songs_fts.rowid = songs.id
         WHERE (:applyDirectoryFilter = 0 OR songs.id < 0 OR songs.parent_directory_path IN (:allowedParentDirs))
+        AND (songs.source_type != 0 OR songs.vibes_resolution_status = 1)
         AND songs_fts MATCH :matchQuery
         ORDER BY songs.title ASC
         LIMIT :limit
@@ -913,6 +889,7 @@ interface MusicDao {
     @Query("""
         SELECT * FROM songs
         WHERE (:applyDirectoryFilter = 0 OR id < 0 OR parent_directory_path IN (:allowedParentDirs))
+        AND (source_type != 0 OR vibes_resolution_status = 1)
         AND title LIKE '%' || :query || '%'
         ORDER BY title ASC
         LIMIT :limit
@@ -930,6 +907,7 @@ interface MusicDao {
     @Query("""
         SELECT * FROM songs
         WHERE (:applyDirectoryFilter = 0 OR id < 0 OR parent_directory_path IN (:allowedParentDirs))
+        AND (source_type != 0 OR vibes_resolution_status = 1)
         AND (title LIKE '%' || :query || '%' OR artist_name LIKE '%' || :query || '%')
         ORDER BY title ASC
         LIMIT :limit
@@ -984,6 +962,7 @@ interface MusicDao {
     @Query("""
         SELECT * FROM songs
         WHERE (:applyDirectoryFilter = 0 OR parent_directory_path IN (:allowedParentDirs))
+        AND (source_type != 0 OR vibes_resolution_status = 1)
         AND genre LIKE :genreName
         ORDER BY title ASC
     """)
@@ -1009,15 +988,10 @@ interface MusicDao {
         INNER JOIN albums ON albums.id = songs.album_id
         WHERE (:applyDirectoryFilter = 0 OR songs.id < 0 OR songs.parent_directory_path IN (:allowedParentDirs))
         AND (
-            :filterMode = 0
-            OR (
-                :filterMode = 1
-                AND songs.source_type = 0
-            )
-            OR (
-                :filterMode = 2
-                AND songs.source_type != 0
-            )
+            (:filterMode = 0 AND (songs.source_type != 0 OR songs.vibes_resolution_status = 1))
+            OR (:filterMode = 1 AND songs.source_type = 0 AND songs.vibes_resolution_status = 1)
+            OR (:filterMode = 2 AND songs.source_type != 0)
+            OR (:filterMode = 3 AND songs.source_type = 0 AND songs.vibes_resolution_status != 1)
         )
         GROUP BY
             albums.id,
@@ -1053,15 +1027,10 @@ interface MusicDao {
         INNER JOIN albums ON albums.id = songs.album_id
         WHERE (:applyDirectoryFilter = 0 OR songs.id < 0 OR songs.parent_directory_path IN (:allowedParentDirs))
         AND (
-            :filterMode = 0
-            OR (
-                :filterMode = 1
-                AND songs.source_type = 0
-            )
-            OR (
-                :filterMode = 2
-                AND songs.source_type != 0
-            )
+            (:filterMode = 0 AND (songs.source_type != 0 OR songs.vibes_resolution_status = 1))
+            OR (:filterMode = 1 AND songs.source_type = 0 AND songs.vibes_resolution_status = 1)
+            OR (:filterMode = 2 AND songs.source_type != 0)
+            OR (:filterMode = 3 AND songs.source_type = 0 AND songs.vibes_resolution_status != 1)
         )
         GROUP BY
             albums.id,
@@ -1110,15 +1079,10 @@ interface MusicDao {
         INNER JOIN albums ON albums.id = songs.album_id
         WHERE (:applyDirectoryFilter = 0 OR songs.id < 0 OR songs.parent_directory_path IN (:allowedParentDirs))
         AND (
-            :filterMode = 0
-            OR (
-                :filterMode = 1
-                AND songs.source_type = 0
-            )
-            OR (
-                :filterMode = 2
-                AND songs.source_type != 0
-            )
+            (:filterMode = 0 AND (songs.source_type != 0 OR songs.vibes_resolution_status = 1))
+            OR (:filterMode = 1 AND songs.source_type = 0 AND songs.vibes_resolution_status = 1)
+            OR (:filterMode = 2 AND songs.source_type != 0)
+            OR (:filterMode = 3 AND songs.source_type = 0 AND songs.vibes_resolution_status != 1)
         )
         GROUP BY
             albums.id,
@@ -1188,6 +1152,7 @@ interface MusicDao {
                 SELECT COUNT(*)
                 FROM songs
                 WHERE songs.album_id = albums.id
+                AND (songs.source_type != 0 OR songs.vibes_resolution_status = 1)
             ) AS song_count,
             albums.date_added AS date_added,
             albums.year AS year
@@ -1275,6 +1240,7 @@ interface MusicDao {
         FROM songs
         INNER JOIN albums ON albums.id = songs.album_id
         WHERE (:applyDirectoryFilter = 0 OR songs.id < 0 OR songs.parent_directory_path IN (:allowedParentDirs))
+        AND (songs.source_type != 0 OR songs.vibes_resolution_status = 1)
         AND (albums.title LIKE '%' || :query || '%' OR albums.artist_name LIKE '%' || :query || '%')
         GROUP BY
             albums.id,
@@ -1315,15 +1281,10 @@ interface MusicDao {
         INNER JOIN artists ON artists.id = song_artist_cross_ref.artist_id
         WHERE (:applyDirectoryFilter = 0 OR songs.id < 0 OR songs.parent_directory_path IN (:allowedParentDirs))
         AND (
-            :filterMode = 0
-            OR (
-                :filterMode = 1
-                AND songs.source_type = 0
-            )
-            OR (
-                :filterMode = 2
-                AND songs.source_type != 0
-            )
+            (:filterMode = 0 AND (songs.source_type != 0 OR songs.vibes_resolution_status = 1))
+            OR (:filterMode = 1 AND songs.source_type = 0 AND songs.vibes_resolution_status = 1)
+            OR (:filterMode = 2 AND songs.source_type != 0)
+            OR (:filterMode = 3 AND songs.source_type = 0 AND songs.vibes_resolution_status != 1)
         )
         GROUP BY artists.id
         ORDER BY
@@ -1349,15 +1310,10 @@ interface MusicDao {
         INNER JOIN artists ON artists.id = song_artist_cross_ref.artist_id
         WHERE (:applyDirectoryFilter = 0 OR songs.id < 0 OR songs.parent_directory_path IN (:allowedParentDirs))
         AND (
-            :filterMode = 0
-            OR (
-                :filterMode = 1
-                AND songs.source_type = 0
-            )
-            OR (
-                :filterMode = 2
-                AND songs.source_type != 0
-            )
+            (:filterMode = 0 AND (songs.source_type != 0 OR songs.vibes_resolution_status = 1))
+            OR (:filterMode = 1 AND songs.source_type = 0 AND songs.vibes_resolution_status = 1)
+            OR (:filterMode = 2 AND songs.source_type != 0)
+            OR (:filterMode = 3 AND songs.source_type = 0 AND songs.vibes_resolution_status != 1)
         )
         GROUP BY artists.id
         ORDER BY
@@ -1418,6 +1374,7 @@ interface MusicDao {
         INNER JOIN song_artist_cross_ref ON song_artist_cross_ref.song_id = songs.id
         INNER JOIN artists ON artists.id = song_artist_cross_ref.artist_id
         WHERE (:applyDirectoryFilter = 0 OR songs.id < 0 OR songs.parent_directory_path IN (:allowedParentDirs))
+        AND (songs.source_type != 0 OR songs.vibes_resolution_status = 1)
         AND artists.name LIKE '%' || :query || '%'
         GROUP BY artists.id
         ORDER BY artists.name ASC
@@ -1459,6 +1416,7 @@ interface MusicDao {
     @Query("""
         SELECT * FROM songs
         WHERE (:applyDirectoryFilter = 0 OR id < 0 OR parent_directory_path IN (:allowedParentDirs))
+        AND (source_type != 0 OR vibes_resolution_status = 1)
         AND genre LIKE :genreName
         ORDER BY title ASC
     """)
@@ -1476,6 +1434,7 @@ interface MusicDao {
     @Query("""
         SELECT * FROM songs
         WHERE (:applyDirectoryFilter = 0 OR id < 0 OR parent_directory_path IN (:allowedParentDirs))
+        AND (source_type != 0 OR vibes_resolution_status = 1)
         AND (
             genre LIKE :genreName
             OR genre LIKE :genrePrefix
@@ -1500,6 +1459,7 @@ interface MusicDao {
     @Query("""
         SELECT * FROM songs
         WHERE (:applyDirectoryFilter = 0 OR id < 0 OR parent_directory_path IN (:allowedParentDirs))
+        AND (source_type != 0 OR vibes_resolution_status = 1)
         AND (genre IS NULL OR genre = '')
         ORDER BY title ASC
     """)
@@ -1509,12 +1469,13 @@ interface MusicDao {
     ): Flow<List<SongEntity>>
 
     // Example: Get all unique genre names
-    @Query("SELECT DISTINCT genre FROM songs WHERE genre IS NOT NULL AND genre != '' ORDER BY genre ASC")
+    @Query("SELECT DISTINCT genre FROM songs WHERE genre IS NOT NULL AND genre != '' AND (source_type != 0 OR vibes_resolution_status = 1) ORDER BY genre ASC")
     fun getUniqueGenres(): Flow<List<String>>
 
     @Query("""
         SELECT DISTINCT genre FROM songs
         WHERE genre IS NOT NULL AND genre != ''
+        AND (source_type != 0 OR vibes_resolution_status = 1)
         AND (:applyDirectoryFilter = 0 OR id < 0 OR parent_directory_path IN (:allowedParentDirs))
         ORDER BY genre ASC
     """)
@@ -1527,6 +1488,7 @@ interface MusicDao {
         SELECT EXISTS(
             SELECT 1 FROM songs
             WHERE (:applyDirectoryFilter = 0 OR id < 0 OR parent_directory_path IN (:allowedParentDirs))
+            AND (source_type != 0 OR vibes_resolution_status = 1)
             AND (genre IS NULL OR genre = '')
         )
     """)
@@ -1774,15 +1736,10 @@ interface MusicDao {
         INNER JOIN artists ON artists.id = song_artist_cross_ref.artist_id
         WHERE (:applyDirectoryFilter = 0 OR songs.id < 0 OR songs.parent_directory_path IN (:allowedParentDirs))
         AND (
-            :filterMode = 0
-            OR (
-                :filterMode = 1
-                AND songs.source_type = 0
-            )
-            OR (
-                :filterMode = 2
-                AND songs.source_type != 0
-            )
+            (:filterMode = 0 AND (songs.source_type != 0 OR songs.vibes_resolution_status = 1))
+            OR (:filterMode = 1 AND songs.source_type = 0 AND songs.vibes_resolution_status = 1)
+            OR (:filterMode = 2 AND songs.source_type != 0)
+            OR (:filterMode = 3 AND songs.source_type = 0 AND songs.vibes_resolution_status != 1)
         )
         GROUP BY artists.id
         ORDER BY artists.name ASC

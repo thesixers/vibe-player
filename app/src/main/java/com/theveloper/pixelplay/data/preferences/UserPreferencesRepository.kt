@@ -864,9 +864,10 @@ suspend fun markDirectoryRulesVersionApplied(version: Int) {
     val lastStorageFilterFlow: Flow<StorageFilter> =
         pref { preferences ->
             when (preferences[PreferencesKeys.LAST_STORAGE_FILTER]) {
-                "ONLINE"  -> StorageFilter.ONLINE
-                "OFFLINE" -> StorageFilter.OFFLINE
-                else      -> StorageFilter.ALL
+                "ONLINE"     -> StorageFilter.ONLINE
+                "OFFLINE"    -> StorageFilter.OFFLINE
+                "UNRESOLVED" -> StorageFilter.UNRESOLVED
+                else         -> StorageFilter.ALL
             }
         }
 

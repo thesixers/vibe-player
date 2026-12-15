@@ -21,10 +21,11 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         PlaylistEntity::class,
         PlaylistSongEntity::class,
         VibesSongEntity::class,
+        VibesLocalSyncCacheEntity::class,
         AiCacheEntity::class,
         AiUsageEntity::class
     ],
-    version = 43,
+    version = 44,
     exportSchema = true
 )
 abstract class PixelPlayDatabase : RoomDatabase() {
@@ -37,6 +38,7 @@ abstract class PixelPlayDatabase : RoomDatabase() {
     abstract fun lyricsDao(): LyricsDao
     abstract fun localPlaylistDao(): LocalPlaylistDao
     abstract fun vibesDao(): VibesDao
+    abstract fun vibesLocalSyncCacheDao(): VibesLocalSyncCacheDao
     abstract fun aiCacheDao(): AiCacheDao
     abstract fun aiUsageDao(): AiUsageDao
 
@@ -926,6 +928,11 @@ abstract class PixelPlayDatabase : RoomDatabase() {
             createIndexIfColumnExists("duration", "index_songs_duration")
             createIndexIfColumnExists("source_type", "index_songs_source_type")
             createCompositeIndexIfColumnsExist(
+                "index_songs_source_type_vibes_resolution_status",
+                "source_type",
+                "vibes_resolution_status"
+            )
+            createCompositeIndexIfColumnsExist(
                 "index_songs_parent_directory_path_source_type_album_id",
                 "parent_directory_path",
                 "source_type",
@@ -1669,6 +1676,82 @@ abstract class PixelPlayDatabase : RoomDatabase() {
             }
             db.execSQL("ALTER TABLE songs_new RENAME TO songs")
             createSongsEntityIndexes(db)
+        }
+
+        val MIGRATION_43_44 = object : Migration(43, 44) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                if (tableExists(db, "songs") && "vibes_resolution_status" !in getTableColumns(db, "songs")) {
+                    db.execSQL(
+                        "ALTER TABLE songs ADD COLUMN vibes_resolution_status INTEGER NOT NULL DEFAULT 0"
+                    )
+                }
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `vibes_local_sync_cache` (
+                        `local_song_id` INTEGER NOT NULL,
+                        `file_path` TEXT NOT NULL,
+                        `date_modified` INTEGER NOT NULL,
+                        `status` INTEGER NOT NULL,
+                        `spotify_id` TEXT,
+                        `title` TEXT,
+                        `artist` TEXT,
+                        `album` TEXT,
+                        `album_artist` TEXT,
+                        `track_number` INTEGER NOT NULL,
+                        `disc_number` INTEGER,
+                        `year` INTEGER NOT NULL,
+                        `genre` TEXT,
+                        `artwork_url` TEXT,
+                        `cached_track_json` TEXT,
+                        `updated_at` INTEGER NOT NULL,
+                        PRIMARY KEY(`local_song_id`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_vibes_local_sync_cache_file_path` ON `vibes_local_sync_cache` (`file_path`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_vibes_local_sync_cache_spotify_id` ON `vibes_local_sync_cache` (`spotify_id`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_vibes_local_sync_cache_status` ON `vibes_local_sync_cache` (`status`)"
+                )
+
+                if (tableExists(db, "songs")) {
+                    createSongsEntityIndexes(db)
+                    db.execSQL("UPDATE songs SET vibes_resolution_status = 1 WHERE source_type != 0")
+
+                    if (tableExists(db, "vibes_songs")) {
+                        db.execSQL(
+                            """
+                            UPDATE songs
+                            SET vibes_resolution_status = 1
+                            WHERE source_type = 0
+                              AND id IN (SELECT local_song_id FROM vibes_songs WHERE local_song_id IS NOT NULL)
+                            """.trimIndent()
+                        )
+                        db.execSQL(
+                            """
+                            INSERT OR IGNORE INTO `vibes_local_sync_cache` (
+                                `local_song_id`, `file_path`, `date_modified`, `status`,
+                                `spotify_id`, `title`, `artist`, `album`, `album_artist`,
+                                `track_number`, `disc_number`, `year`, `genre`, `artwork_url`,
+                                `cached_track_json`, `updated_at`
+                            )
+                            SELECT
+                                s.id, s.file_path, s.date_added, 1,
+                                vs.spotify_id, vs.title, vs.artist, vs.album, s.album_artist,
+                                vs.track_number, vs.disc_number, vs.year, vs.genre, vs.artwork_url,
+                                NULL, s.date_added
+                            FROM songs s
+                            INNER JOIN vibes_songs vs ON vs.local_song_id = s.id
+                            """.trimIndent()
+                        )
+                    }
+                }
+            }
         }
 
     }

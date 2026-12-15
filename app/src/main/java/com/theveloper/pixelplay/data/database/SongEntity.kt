@@ -25,6 +25,16 @@ object SourceType {
     }
 }
 
+/** Resolution state of a local track against the Vibes/Spotify catalog. */
+object VibesResolutionStatus {
+    /** Newly scanned or transient network error; retry on next online sync. */
+    const val PENDING = 0
+    /** Matched to Spotify/Vibes metadata (or cloud Vibes track). */
+    const val RESOLVED = 1
+    /** Checked against Vibes server with no valid Spotify match found. */
+    const val UNRESOLVED = 2
+}
+
 @Entity(
     tableName = "songs",
     indices = [
@@ -39,6 +49,7 @@ object SourceType {
         Index(value = ["date_added"], unique = false),
         Index(value = ["duration"], unique = false),
         Index(value = ["source_type"], unique = false),
+        Index(value = ["source_type", "vibes_resolution_status"], unique = false),
         Index(value = ["parent_directory_path", "source_type", "album_id"], unique = false),
         Index(value = ["parent_directory_path", "source_type", "id"], unique = false)
     ],
@@ -83,7 +94,8 @@ data class SongEntity(
     @ColumnInfo(name = "bitrate") val bitrate: Int? = null, // bits per second
     @ColumnInfo(name = "sample_rate") val sampleRate: Int? = null, // Hz
     @ColumnInfo(name = "artists_json") val artistsJson: String? = null,
-    @ColumnInfo(name = "source_type", defaultValue = "0") val sourceType: Int = SourceType.LOCAL
+    @ColumnInfo(name = "source_type", defaultValue = "0") val sourceType: Int = SourceType.LOCAL,
+    @ColumnInfo(name = "vibes_resolution_status", defaultValue = "0") val vibesResolutionStatus: Int = VibesResolutionStatus.PENDING
 )
 
 private fun SongEntity.toSongInternal(artists: List<ArtistRef>): Song {
@@ -208,7 +220,12 @@ fun Song.toEntity(filePathFromMediaStore: String, parentDirFromMediaStore: Strin
         mimeType = this.mimeType,
         bitrate = this.bitrate,
         sampleRate = this.sampleRate,
-        sourceType = SourceType.fromContentUri(this.contentUriString)
+        sourceType = SourceType.fromContentUri(this.contentUriString),
+        vibesResolutionStatus = if (SourceType.fromContentUri(this.contentUriString) == SourceType.VIBES) {
+            VibesResolutionStatus.RESOLVED
+        } else {
+            VibesResolutionStatus.PENDING
+        }
     )
 }
 
@@ -247,6 +264,11 @@ fun Song.toEntityWithoutPaths(): SongEntity {
         mimeType = this.mimeType,
         bitrate = this.bitrate,
         sampleRate = this.sampleRate,
-        sourceType = SourceType.fromContentUri(this.contentUriString)
+        sourceType = SourceType.fromContentUri(this.contentUriString),
+        vibesResolutionStatus = if (SourceType.fromContentUri(this.contentUriString) == SourceType.VIBES) {
+            VibesResolutionStatus.RESOLVED
+        } else {
+            VibesResolutionStatus.PENDING
+        }
     )
 }

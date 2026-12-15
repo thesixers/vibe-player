@@ -181,8 +181,10 @@ constructor(
                             // Chunk deletions to avoid SQLite variable limit (default 999)
                             val batchSize = 500
                             deletedIds.chunked(batchSize).forEach { chunk ->
-                                musicDao.deleteSongsByIds(chunk.toList())
-                                musicDao.deleteCrossRefsBySongIds(chunk.toList())
+                                val idList = chunk.toList()
+                                musicDao.deleteSongsByIds(idList)
+                                musicDao.deleteCrossRefsBySongIds(idList)
+                                vibesRepository.removeCachedLocalResolutions(idList)
                             }
                         } else {
                             Timber.tag(TAG).d("No deleted songs found.")
@@ -234,8 +236,16 @@ constructor(
                     Timber.tag(TAG)
                         .i("Fetched ${songsToInsert.size} new/modified songs from MediaStore.")
 
+                    // Preserve previously verified Spotify/Vibes metadata & Unresolved flags across scans
+                    val songsWithCachedResolution =
+                        if (songsToInsert.isNotEmpty()) {
+                            vibesRepository.applyCachedLocalResolutions(songsToInsert)
+                        } else {
+                            songsToInsert
+                        }
+
                     // --- PROCESSING PHASE ---
-                    val anySongsFetched = songsToInsert.isNotEmpty()
+                    val anySongsFetched = songsWithCachedResolution.isNotEmpty()
                     if (anySongsFetched) {
 
                         val allExistingArtists =
@@ -263,7 +273,7 @@ constructor(
 
                         val (correctedSongs, albums, artists, crossRefs) =
                                 preProcessAndDeduplicateWithMultiArtist(
-                                        songs = songsToInsert,
+                                        songs = songsWithCachedResolution,
                                         artistDelimiters = artistDelimiters,
                                         wordDelimiters = artistWordDelimiters,
                                         extractFromTitle = extractArtistsFromTitle,

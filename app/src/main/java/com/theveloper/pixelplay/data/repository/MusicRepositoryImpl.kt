@@ -381,6 +381,7 @@ class MusicRepositoryImpl @Inject constructor(
         StorageFilter.ALL -> 0
         StorageFilter.OFFLINE -> 1
         StorageFilter.ONLINE -> 2
+        StorageFilter.UNRESOLVED -> 3
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)

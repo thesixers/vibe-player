@@ -63,6 +63,7 @@
 -keep class com.theveloper.pixelplay.data.network.vibes.** { *; }
 -keepclassmembers class com.theveloper.pixelplay.data.network.vibes.** { *; }
 -keep class com.theveloper.pixelplay.data.database.VibesSongEntity { *; }
+-keep class com.theveloper.pixelplay.data.database.VibesLocalSyncCacheEntity { *; }
 
 -keepattributes Signature, InnerClasses, EnclosingMethod, AnnotationDefault, *Annotation*
 
